@@ -17,7 +17,7 @@ export const runtime = "nodejs";
  *   Nunca rejeita por campo faltando (Norma v1.0, item 2): grava com incompleto=true, campos_faltando e
  *   severidade elevada (baixo→medio). Reenvio completo da mesma dedupe_key limpa a marca (autocorreção).
  *
- * PATCH (robô ou HD Central) { id, status, hd_central_sessao?, tentativas_mais?: 1 }
+ * PATCH (robô ou HD Central) { id, status, hd_central_sessao?, tentativas_mais?: 1, motivo? }
  *   status: em_atendimento | aguardando_helder | falha_hd_central | resolvido | descartado
  *
  * GET ?status=aberto,falha_hd_central &limite=100 → { itens }
@@ -200,6 +200,10 @@ export async function PATCH(request: NextRequest) {
   if (typeof b.hd_central_sessao === "string") mudanca.hd_central_sessao = txt(b.hd_central_sessao, 200);
   if (b.tentativas_mais) mudanca.tentativas = ((atual.data as { tentativas: number }).tentativas ?? 0) + 1;
   if (status === "aguardando_helder") mudanca.ultimo_push_em = new Date().toISOString();
+  // Motivo da falha (ex.: "ECONNREFUSED 127.0.0.1:5690", "timeout 30s") — revisão semanal 30/11.
+  const motivo = txt(b?.motivo, 500);
+  if (motivo) mudanca.motivo_falha = motivo;
+  else if (status === "falha_hd_central") mudanca.motivo_falha = "sem motivo informado";
 
   const up = await auth.db.from("eventos_hd").update(mudanca).eq("tenant_id", auth.tenantId).eq("id", id);
   if (up.error) return apiError("Erro ao atualizar: " + up.error.message, 500);
@@ -209,7 +213,7 @@ export async function PATCH(request: NextRequest) {
     agentId: agent?.id ?? null,
     action: "eventos.status",
     outcome: "ok",
-    input: { id, status },
+    input: { id, status, motivo: motivo || undefined },
   });
   return apiOk({ ok: true, id, status });
 }
