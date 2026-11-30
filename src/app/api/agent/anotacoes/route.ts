@@ -35,6 +35,8 @@ async function resolveTenant(request: NextRequest, admin: Admin): Promise<string
   return (await getCurrentTenantId()) ?? apiError("Tenant não encontrado", 403);
 }
 
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 const addDays = (iso: string, n: number) => {
   const d = new Date(`${iso}T12:00:00Z`);
   d.setUTCDate(d.getUTCDate() + n);
@@ -59,13 +61,36 @@ async function postHandler(request: NextRequest) {
   const nota = String(b.nota ?? "").trim();
 
   // Próxima ação do cliente no CRM (a que o Prospector respeita): { cliente_id, proxima_acao, proximo_contato }
+  // cliente_id aceita o UUID ou o nome/nome fantasia do cliente (30/11: a Recepcionista mandou "Belfar"
+  // e a rota quebrava com 500 "invalid input syntax for type uuid").
   if (typeof b.cliente_id === "string" && typeof b.proxima_acao === "string") {
+    const ref = b.cliente_id.trim();
+    let clienteId = UUID_RE.test(ref) ? ref : null;
+    if (!clienteId) {
+      if (!ref) return apiError("Informe cliente_id (UUID ou nome do cliente).", 400);
+      const termo = ref.replace(/[%,()]/g, " ");
+      const { data: cs } = await db
+        .from("customers")
+        .select("id, name")
+        .eq("tenant_id", tenant)
+        .or(`name.ilike.%${termo}%,trade_name.ilike.%${termo}%`)
+        .limit(5);
+      const lista = (cs ?? []) as Array<{ id: string; name: string }>;
+      if (lista.length !== 1) {
+        return apiError(
+          lista.length ? `Mais de um cliente bate com "${ref}": ${lista.map((c) => c.name).join(", ")}` : `Cliente "${ref}" não encontrado.`,
+          lista.length ? 409 : 404
+        );
+      }
+      clienteId = lista[0].id;
+    }
     const upd: Record<string, unknown> = { next_action: b.proxima_acao.trim() || null };
     if (typeof b.proximo_contato === "string" && /^\d{4}-\d{2}-\d{2}$/.test(b.proximo_contato)) upd.next_contact_at = b.proximo_contato;
-    const { error: e1 } = await db.from("customers").update(upd).eq("id", b.cliente_id).eq("tenant_id", tenant);
+    const { data: atual, error: e1 } = await db.from("customers").update(upd).eq("id", clienteId).eq("tenant_id", tenant).select("id");
     if (e1) return apiError(e1.message, 500);
-    if (nota) await db.from("crm_activities").insert({ tenant_id: tenant, customer_id: b.cliente_id, type: "nota", summary: nota.slice(0, 2000), created_by: "claude" });
-    return apiOk({ cliente_id: b.cliente_id, ...upd });
+    if (!atual?.length) return apiError(`Cliente ${ref} não encontrado.`, 404);
+    if (nota) await db.from("crm_activities").insert({ tenant_id: tenant, customer_id: clienteId, type: "nota", summary: nota.slice(0, 2000), created_by: "claude" });
+    return apiOk({ cliente_id: clienteId, ...upd });
   }
 
   // Pedido de cotação ainda sem orçamento no ERP → oportunidade "a responder" (aparece na carteira).

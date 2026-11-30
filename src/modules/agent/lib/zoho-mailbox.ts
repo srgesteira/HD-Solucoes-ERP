@@ -27,13 +27,30 @@ function imapClient(cfg: OutboundMailConfig): ImapFlow {
   });
 }
 
-async function withImap<T>(cfg: OutboundMailConfig, fn: (c: ImapFlow) => Promise<T>): Promise<T> {
+/** Queda de conexão do IMAP do Zoho (ex.: "Unexpected close" às 7h55 de 30/11) — vale 1 nova tentativa. */
+const QUEDA_IMAP = /unexpected close|econnreset|etimedout|epipe|socket|connection not available|closed/i;
+
+async function umaVezImap<T>(cfg: OutboundMailConfig, fn: (c: ImapFlow) => Promise<T>): Promise<T> {
   const client = imapClient(cfg);
   await client.connect();
   try {
     return await fn(client);
   } finally {
     await client.logout().catch(() => undefined);
+  }
+}
+
+/**
+ * IMAP aqui é só leitura (listar, buscar, ler, achar o original de uma resposta) — repetir não
+ * tem efeito externo. O envio é SMTP (sendMessage) e NUNCA é repetido, para não duplicar e-mail.
+ */
+async function withImap<T>(cfg: OutboundMailConfig, fn: (c: ImapFlow) => Promise<T>): Promise<T> {
+  try {
+    return await umaVezImap(cfg, fn);
+  } catch (e) {
+    if (!QUEDA_IMAP.test(e instanceof Error ? e.message : String(e))) throw e;
+    await new Promise((r) => setTimeout(r, 1500));
+    return umaVezImap(cfg, fn);
   }
 }
 
