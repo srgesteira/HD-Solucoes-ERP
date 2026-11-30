@@ -29,6 +29,32 @@ const STATUS_PATCH = ["em_atendimento", "aguardando_helder", "falha_hd_central",
 const ABERTOS = ["aberto", "em_atendimento", "aguardando_helder", "falha_hd_central"];
 
 /**
+ * Regra 4 da Norma (máquina de estados do evento). Antes o PATCH aceitava qualquer troca —
+ * em 27/11 um evento MÉDIO do Financeiro foi parar em aguardando_helder (achado 30/11).
+ * Mesmo estado de novo = permitido (idempotente). Resolvido/descartado não reabrem.
+ */
+const TRANSICOES: Record<string, string[]> = {
+  aberto: ["em_atendimento", "falha_hd_central", "resolvido", "descartado"],
+  em_atendimento: ["aguardando_helder", "resolvido", "descartado"],
+  aguardando_helder: ["resolvido", "descartado"],
+  falha_hd_central: ["resolvido", "descartado"],
+  resolvido: [],
+  descartado: [],
+};
+const SO_CRITICO = ["em_atendimento", "aguardando_helder"];
+
+function transicaoRecusada(de: string, para: string, severidade: string): string | null {
+  if (de === para) return null;
+  if (!(TRANSICOES[de] ?? []).includes(para)) {
+    return `Transição ${de} → ${para} não permitida (Norma, Regra 4). De ${de} só pode ir para: ${(TRANSICOES[de] ?? []).join(", ") || "nada (estado final)"}.`;
+  }
+  if (SO_CRITICO.includes(para) && severidade !== "critico") {
+    return `Evento ${severidade} não vai para ${para}: só crítico abre atendimento (Norma, Regra 5). Médio se resolve no resumo das 8h (aberto → resolvido/descartado).`;
+  }
+  return null;
+}
+
+/**
  * Campos obrigatórios por robô, além dos universais (robo, tipo, resumo, severidade, dedupe_key).
  * Só o que o robô de fato manda hoje — exigir campo que ninguém envia marcaria tudo como incompleto.
  */
@@ -194,8 +220,16 @@ export async function PATCH(request: NextRequest) {
   if (!Number.isInteger(id) || id <= 0) return apiError("Informe 'id'.", 400);
   if (!STATUS_PATCH.includes(status)) return apiError("'status' inválido: " + STATUS_PATCH.join(", "), 400);
 
-  const atual = await auth.db.from("eventos_hd").select("id, tentativas").eq("tenant_id", auth.tenantId).eq("id", id).maybeSingle();
+  const atual = await auth.db.from("eventos_hd").select("id, tentativas, status, severidade").eq("tenant_id", auth.tenantId).eq("id", id).maybeSingle();
   if (!atual.data) return apiError("Evento não encontrado.", 404);
+  const { status: de, severidade } = atual.data as { status: string; severidade: string };
+  // Reenvio do mesmo crítico enquanto o Helder não respondeu: o Escalar pode pedir em_atendimento
+  // de novo. Não é erro — fica como está (o 00c já repete o push).
+  if (de === "aguardando_helder" && status === "em_atendimento") {
+    return apiOk({ ok: true, id, status: de, ignorado: "evento já aguardando o Helder" });
+  }
+  const recusa = transicaoRecusada(de, status, severidade);
+  if (recusa) return apiError(recusa, 409);
   const mudanca: Record<string, unknown> = { status };
   if (typeof b.hd_central_sessao === "string") mudanca.hd_central_sessao = txt(b.hd_central_sessao, 200);
   if (b.tentativas_mais) mudanca.tentativas = ((atual.data as { tentativas: number }).tentativas ?? 0) + 1;
