@@ -26,6 +26,13 @@ export const accountsPayableUpdateSchema = z
     notes: z.string().max(5000).nullable().optional(),
     status: payableStatusEnum.optional(),
     current_amount: z.coerce.number().min(0).max(1e12).optional(),
+    /** Valor original do título (ex.: alinhar ao valor da NF). */
+    original_amount: z.coerce.number().min(0).max(1e12).optional(),
+    /**
+     * Trava o título contra o recálculo automático pelo pedido de compra.
+     * Ligado automaticamente quando vencimento/valor de um título de PC é editado à mão.
+     */
+    amount_locked: z.boolean().optional(),
     payment_date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).nullable().optional(),
     pay_amount: z.coerce.number().positive().max(1e12).optional(),
     /** Ajuste manual de saldo; define amount_locked e acrescenta nota automática. */

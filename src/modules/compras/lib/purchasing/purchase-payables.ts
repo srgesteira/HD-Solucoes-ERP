@@ -506,7 +506,6 @@ export async function ensurePayablesSyncedForPurchaseOrder(
     changedFields.supplier_id;
 
   if (!shouldSync) return undefined;
-  if (shouldManagePayablesForStatus(poStatus)) return undefined;
 
   const { count, error } = await admin
     .from("accounts_payable")

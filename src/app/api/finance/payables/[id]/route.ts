@@ -130,6 +130,31 @@ export async function PUT(request: NextRequest, ctx: Ctx) {
     update.current_amount = b.current_amount;
   }
   if (b.payment_date !== undefined) update.payment_date = b.payment_date;
+  if (
+    b.original_amount !== undefined &&
+    b.pay_amount == null &&
+    b.adjust_amount == null
+  ) {
+    update.original_amount = b.original_amount;
+  }
+  // Título de pedido de compra alinhado à mão (vencimento/valor da NF): trava contra
+  // o recálculo automático do PC (reconcilePayablesForPurchaseOrder), senão qualquer
+  // edição/recebimento do pedido volta o título para chegada + prazo e total do pedido.
+  const dueChangedManually =
+    b.due_date !== undefined &&
+    b.due_date !== String(row.due_date ?? "").slice(0, 10);
+  const amountChangedManually =
+    (b.current_amount !== undefined || b.original_amount !== undefined) &&
+    b.pay_amount == null &&
+    b.adjust_amount == null;
+  if (b.amount_locked !== undefined) {
+    update.amount_locked = b.amount_locked;
+  } else if (
+    row.purchase_order_id &&
+    (dueChangedManually || amountChangedManually)
+  ) {
+    update.amount_locked = true;
+  }
   if (b.adjust_amount != null) {
     const prev = Number(row.current_amount ?? 0);
     update.current_amount = current_amount;

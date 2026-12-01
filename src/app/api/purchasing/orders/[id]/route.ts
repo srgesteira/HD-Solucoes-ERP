@@ -615,8 +615,12 @@ export async function PUT(request: NextRequest, { params }: Params) {
     expected_delivery: updateData.expected_delivery !== undefined,
     supplier_id: updateData.supplier_id !== undefined,
   };
+  // Só recalcula os títulos quando o status muda ou quando muda algo que afeta
+  // valor/prazo (payablesChangedFields). Editar notas, datas de chegada etc. não
+  // pode mexer em vencimentos já alinhados à NF.
+  const statusChanged = previousStatus !== data.status;
   const payablesResult =
-    transitioningToReceived
+    transitioningToReceived || !statusChanged
       ? {}
       : await ensurePayablesForPurchaseOrder(admin, tenantId, payablesOrder, {
           previousStatus,
