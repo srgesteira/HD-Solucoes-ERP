@@ -106,9 +106,8 @@ function painelHtml(d: LabelPrintData): string {
 
 function filtroHtml(d: LabelPrintData): string {
   const completa = d.modelo === "filtro_completa";
-  const trace = [d.pedido ? `PV: ${d.pedido}` : "", d.pedidoCliente?.trim() ? `PED.: ${d.pedidoCliente.trim()}` : ""]
-    .filter(Boolean)
-    .join(" · ");
+  // Etiqueta de filtro (seta de fluxo) não leva cliente, PV nem pedido do cliente (Helder, 01/12/2026).
+  const trace = "";
   const logo = `<div class="etiqueta-filtro__logo-wrap">${logoHtml(d, "etiqueta-filtro__logo-img", "etiqueta-painel__logo-text")}</div>`;
   const right = `<div class="etiqueta-filtro__right"><div class="etiqueta-filtro__qr"><img src="${d.qrDataUrl}" alt=""></div></div>`;
   const center = completa
