@@ -94,6 +94,16 @@ export async function PUT(request: NextRequest, { params }: Params) {
         : String(b.state_registration).trim() || null;
   }
 
+  // Funil do CRM (lead → contato → qualificado → cliente). "cliente" = já comprou (trigger do PV também marca).
+  if (b.crm_stage !== undefined) {
+    const stage = String(b.crm_stage ?? "").trim();
+    const STAGES = ["lead", "contato", "qualificado", "cliente", "inativo", "perdido"];
+    if (!STAGES.includes(stage)) {
+      return apiError(`crm_stage inválido. Use: ${STAGES.join(", ")}.`, 400);
+    }
+    (updateData as Record<string, unknown>).crm_stage = stage;
+  }
+
   if (Object.keys(updateData).length === 0) {
     return apiError("Nenhum campo para atualizar", 400);
   }
