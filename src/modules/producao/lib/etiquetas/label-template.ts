@@ -18,6 +18,8 @@ export type LabelTemplate = {
   modelo: LabelModelo;
   /** Quantas etiquetas por peça (ex.: filtro Daikin = 2). Padrão 1. */
   copias_por_unidade?: number;
+  /** Embalagem: quantas peças vão em cada volume (caixa). Vazio = todas num volume. */
+  itens_por_volume?: number;
   /** Link do QR Code (ex.: manual do produto no site). Vazio = site da empresa. */
   qr_url?: string;
   /** Texto livre extra no painel (ex.: "220V · 60Hz", "Ventilação: 1.200 m³/h"). */
@@ -47,6 +49,8 @@ export type LabelFormato = {
   altura_mm: number;
   impressora: string;
 };
+
+export const EMBALAGEM_FORMATO: LabelFormato = { largura_mm: 100, altura_mm: 150, impressora: "Elgin L42 Pro" };
 
 export const LABEL_FORMATOS: Record<"painel" | "filtro", LabelFormato> = {
   painel: { largura_mm: 50, altura_mm: 30, impressora: "Elgin L42 Pro" },
@@ -148,6 +152,10 @@ export function parseLabelTemplate(raw: unknown): LabelTemplate | null {
   return {
     modelo,
     copias_por_unidade: Number.isFinite(cp) && cp >= 1 ? Math.min(10, Math.floor(cp)) : 1,
+    itens_por_volume:
+      Number.isFinite(Number(r.itens_por_volume)) && Number(r.itens_por_volume) >= 1
+        ? Math.floor(Number(r.itens_por_volume))
+        : undefined,
     qr_url: s("qr_url"),
     linha_extra: s("linha_extra"),
     classe: s("classe"),

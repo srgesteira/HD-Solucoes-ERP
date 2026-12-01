@@ -4,6 +4,7 @@ import { useEffect, useMemo, useState } from "react";
 import { toast } from "sonner";
 import { Loader2, Printer, Save } from "lucide-react";
 import { Button } from "@/shared/ui/button";
+import { dividirVolumes, printVolumesInIframe, type VolumeData } from "@/modules/producao/lib/etiquetas/embalagem-print";
 import {
   decidirModeloFiltro,
   descricaoSemMedida,
@@ -231,6 +232,45 @@ export function ProductionLabelModal({ orderItemId, open, onClose, canFinish, on
     return true;
   };
 
+  const porVolume = Math.max(1, Math.floor(tpl.itens_por_volume ?? info?.quantidade ?? 1));
+  const volumes = info ? dividirVolumes(info.quantidade, porVolume) : [];
+
+  const printEmbalagem = () => {
+    if (!info || busy || !qr) return;
+    const lote = gerarLote(info.pedido || info.op || "");
+    let ini = 1;
+    const list: VolumeData[] = volumes.map((q, i) => {
+      const d: VolumeData = {
+        volume: i + 1,
+        totalVolumes: volumes.length,
+        codigo: info.codigo,
+        descricao: info.descricao,
+        quantidade: q,
+        serieIni: ini,
+        serieFim: ini + q - 1,
+        lote,
+        cliente: info.cliente,
+        pedido: info.pedido,
+        pedidoCliente: info.pedido_cliente,
+        logoDataUrl: logo,
+        qrDataUrl: (tpl.modelo === "painel" && qrPainel) || qr,
+        empresa: info.empresa.nome,
+        site: info.empresa.site.replace(/^https?:\/\//, ""),
+      };
+      ini += q;
+      return d;
+    });
+    setBusy(true);
+    try {
+      printVolumesInIframe(list, `Embalagem ${info.pedido}`);
+      void saveTemplate(true);
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : "Erro ao imprimir");
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const print = (alvo: Alvo) => {
     if (!info || busy) return;
     const totalAlvo = alvo === "filtros" ? totalFiltros : info.quantidade;
@@ -441,6 +481,30 @@ export function ProductionLabelModal({ orderItemId, open, onClose, canFinish, on
                   <iframe title={p.titulo} className="w-full h-40 rounded-md border border-dashed border-slate-300 bg-slate-100" srcDoc={p.html} />
                 </div>
               ))}
+            </div>
+
+            <div className="rounded-md border border-slate-200 p-3 space-y-2">
+              <p className="text-xs font-semibold text-slate-700">Embalagem (etiqueta de volume 100×150 mm)</p>
+              <div className="grid gap-3 sm:grid-cols-2 items-end">
+                <label className="text-xs font-medium text-slate-700">
+                  Peças por volume
+                  <input
+                    className={inputCls}
+                    inputMode="numeric"
+                    value={String(porVolume)}
+                    onChange={(e) => set({ itens_por_volume: Math.max(1, Number(e.target.value.replace(/\D/g, "")) || 1) })}
+                  />
+                </label>
+                <p className="text-[11px] text-slate-600">
+                  {volumes.length} volume{volumes.length > 1 ? "s" : ""}: {volumes.join(" + ")} peças
+                </p>
+              </div>
+              <div className="flex justify-end">
+                <Button type="button" size="sm" variant="outline" disabled={busy || !qr} onClick={printEmbalagem}>
+                  <Printer className="h-3.5 w-3.5 mr-1" />
+                  Imprimir embalagem ({volumes.length} vol.) · 100×150 mm
+                </Button>
+              </div>
             </div>
 
             {canFinish && onFinish ? (

@@ -157,7 +157,7 @@ export function familiaDaLista(list: LabelPrintData[]): "painel" | "filtro" {
   return list.length && familiaDoModelo(list[0].modelo) === "painel" ? "painel" : "filtro";
 }
 
-const PRINT_SCRIPT = `<script>
+export const PRINT_SCRIPT = `<script>
 (function(){
   var printed=false;
   function fechar(){ try{ window.close(); }catch(e){} }
