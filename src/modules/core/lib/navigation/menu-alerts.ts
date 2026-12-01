@@ -156,6 +156,7 @@ export async function loadMenuAlerts(
           .from("products")
           .select("*", { count: "exact", head: true })
           .eq("tenant_id", tenantId)
+          .eq("is_active", true)
           .eq("engineering_workflow_status", ENGINEERING_STATUS_PENDING);
         if (!error) {
           const n = count ?? 0;

@@ -195,7 +195,7 @@ export async function loadDataHealthIssues(
       .eq("is_active", true)
       // Lead/contato da prospecção não é cliente: só quem compra precisa de CNPJ/endereço para NF.
       .eq("crm_stage" as never, "cliente")
-      .or("address.is.null,address.eq.")
+      .or("address_state.is.null,address_state.eq.")
   );
   if (customersNoAddress > 0) {
     const { data: rows } = await admin
@@ -204,7 +204,7 @@ export async function loadDataHealthIssues(
       .eq("tenant_id", tenantId)
       .eq("is_active", true)
       .eq("crm_stage" as never, "cliente")
-      .or("address.is.null,address.eq.")
+      .or("address_state.is.null,address_state.eq.")
       .limit(AFFECTED_ITEM_LIMIT);
     const items = (rows ?? []).map((c) => ({
       id: c.id,
@@ -215,7 +215,7 @@ export async function loadDataHealthIssues(
       rule_id: "customers_without_address",
       module: "Vendas · Faturamento",
       severity: "warning",
-      title: "Clientes sem endereço cadastrado",
+      title: "Clientes sem UF cadastrada",
       impact:
         "Sem UF de destino, o motor fiscal degrada para regra coringa — alíquota pode sair errada.",
       count: customersNoAddress,
