@@ -146,7 +146,8 @@ export function ProductionLabelModal({ orderItemId, open, onClose, canFinish, on
     const out: LabelPrintData[] = [];
     if (alvo !== "filtros") {
       const total = info.quantidade;
-      for (const serie of pick(total)) {
+      const copias = Math.max(1, Math.floor(tpl.copias_por_unidade ?? 1));
+      for (const serie of pick(total)) for (let c = 0; c < copias; c++) {
         out.push({
           ...common,
           modelo: tpl.modelo,
@@ -330,6 +331,16 @@ export function ProductionLabelModal({ orderItemId, open, onClose, canFinish, on
                 </label>
               )}
             </div>
+
+            <label className="block text-xs font-medium text-slate-700">
+              Etiquetas por peça
+              <input
+                className={inputCls}
+                inputMode="numeric"
+                value={String(tpl.copias_por_unidade ?? 1)}
+                onChange={(e) => set({ copias_por_unidade: Math.max(1, Number(e.target.value.replace(/\D/g, "")) || 1) })}
+              />
+            </label>
 
             {tpl.modelo === "painel" ? (
               <label className="block text-xs font-medium text-slate-700">

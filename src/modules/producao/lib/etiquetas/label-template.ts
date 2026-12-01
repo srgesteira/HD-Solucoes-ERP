@@ -16,6 +16,8 @@ export type FiltroModelo = "filtro_completa" | "filtro_simples";
 
 export type LabelTemplate = {
   modelo: LabelModelo;
+  /** Quantas etiquetas por peça (ex.: filtro Daikin = 2). Padrão 1. */
+  copias_por_unidade?: number;
   /** Link do QR Code (ex.: manual do produto no site). Vazio = site da empresa. */
   qr_url?: string;
   /** Texto livre extra no painel (ex.: "220V · 60Hz", "Ventilação: 1.200 m³/h"). */
@@ -142,8 +144,10 @@ export function parseLabelTemplate(raw: unknown): LabelTemplate | null {
   const s = (k: string) => (typeof r[k] === "string" ? (r[k] as string) : undefined);
   const n = Number(r.filtros_por_unidade);
   const fm = r.filtro_modelo;
+  const cp = Number(r.copias_por_unidade);
   return {
     modelo,
+    copias_por_unidade: Number.isFinite(cp) && cp >= 1 ? Math.min(10, Math.floor(cp)) : 1,
     qr_url: s("qr_url"),
     linha_extra: s("linha_extra"),
     classe: s("classe"),
