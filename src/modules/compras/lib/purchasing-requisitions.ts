@@ -158,7 +158,7 @@ async function queryRequisitionRows(
     .eq("status", "draft")
     .is("purchase_order_id", null)
     .or(
-      "sales_order_item_id.not.is.null,production_order_item_id.not.is.null"
+      "sales_order_item_id.not.is.null,production_order_item_id.not.is.null,trace_key.like.avulsa:*"
     );
 
   const result = opts.includeNeedDate
@@ -377,7 +377,7 @@ export async function countPurchaseRequisitions(
     .eq("status", "draft")
     .is("purchase_order_id", null)
     .or(
-      "sales_order_item_id.not.is.null,production_order_item_id.not.is.null"
+      "sales_order_item_id.not.is.null,production_order_item_id.not.is.null,trace_key.like.avulsa:*"
     );
 
   if (error) throw new Error(error.message);

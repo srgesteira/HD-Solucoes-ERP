@@ -156,6 +156,13 @@ const MENU_STRUCTURE: NavEntry[] = [
         anyOf: ["logistics", "purchasing"],
       },
       {
+        title: "Nova requisição avulsa",
+        href: "/purchasing/requisitions/nova",
+        icon: ShoppingCart,
+        module: "logistics",
+        anyOf: ["logistics", "purchasing"],
+      },
+      {
         title: "Devoluções de compra",
         href: "/purchasing/returns",
         icon: RotateCcw,

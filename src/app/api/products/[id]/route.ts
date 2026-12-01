@@ -189,6 +189,12 @@ export async function PUT(request: NextRequest, { params }: Params) {
     updateRow.cost_price = validated.cost_price;
   }
   if (validated.is_active !== undefined) updateRow.is_active = validated.is_active;
+  // Fornecedor preferido (o Comprador usa para agrupar requisições e cotar).
+  if (body && typeof body === "object" && "preferred_supplier_id" in (body as Record<string, unknown>)) {
+    const v = (body as Record<string, unknown>).preferred_supplier_id;
+    (updateRow as Record<string, unknown>).preferred_supplier_id =
+      typeof v === "string" && v.trim() ? v.trim() : null;
+  }
   if (validated.use_custom_bdi !== undefined) {
     updateRow.use_custom_bdi = validated.use_custom_bdi;
   }

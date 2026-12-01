@@ -523,6 +523,14 @@ export function RequisitionsTab({ search = "" }: RequisitionsTabProps) {
 
   return (
     <CronogramaPanel>
+      <div className="mb-3 flex justify-end">
+        <a
+          href="/purchasing/requisitions/nova"
+          className="inline-flex items-center rounded-md bg-slate-900 px-3 py-2 text-sm font-medium text-white hover:bg-slate-800"
+        >
+          + Requisição avulsa
+        </a>
+      </div>
       <RequisitionsBatchActionsBar
         selectedRows={selectedRows}
         onClearSelection={() => setSelectedIds(new Set())}
