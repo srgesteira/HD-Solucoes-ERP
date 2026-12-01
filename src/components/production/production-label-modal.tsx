@@ -484,7 +484,7 @@ export function ProductionLabelModal({ orderItemId, open, onClose, canFinish, on
             </div>
 
             <div className="rounded-md border border-slate-200 p-3 space-y-2">
-              <p className="text-xs font-semibold text-slate-700">Embalagem (etiqueta de volume 100×150 mm)</p>
+              <p className="text-xs font-semibold text-slate-700">Embalagem (etiqueta de volume 100×50 mm + etiqueta FRÁGIL para cada volume)</p>
               <div className="grid gap-3 sm:grid-cols-2 items-end">
                 <label className="text-xs font-medium text-slate-700">
                   Peças por volume
@@ -502,7 +502,7 @@ export function ProductionLabelModal({ orderItemId, open, onClose, canFinish, on
               <div className="flex justify-end">
                 <Button type="button" size="sm" variant="outline" disabled={busy || !qr} onClick={printEmbalagem}>
                   <Printer className="h-3.5 w-3.5 mr-1" />
-                  Imprimir embalagem ({volumes.length} vol.) · 100×150 mm
+                  Imprimir embalagem ({volumes.length} vol. + {volumes.length} frágil) · 100×50 mm
                 </Button>
               </div>
             </div>

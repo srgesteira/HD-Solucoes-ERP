@@ -50,7 +50,7 @@ export type LabelFormato = {
   impressora: string;
 };
 
-export const EMBALAGEM_FORMATO: LabelFormato = { largura_mm: 100, altura_mm: 150, impressora: "Elgin L42 Pro" };
+export const EMBALAGEM_FORMATO: LabelFormato = { largura_mm: 100, altura_mm: 50, impressora: "Elgin L42 Pro" };
 
 export const LABEL_FORMATOS: Record<"painel" | "filtro", LabelFormato> = {
   painel: { largura_mm: 50, altura_mm: 30, impressora: "Elgin L42 Pro" },
