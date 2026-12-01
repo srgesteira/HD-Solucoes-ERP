@@ -549,6 +549,56 @@ export async function loadMenuAlerts(
     );
   }
 
+  if (access.vendas) {
+    tasks.push(
+      (async () => {
+        const db = asUntypedAdmin(admin);
+        // PV atrasado: prazo de entrega vencido e ainda não expedido/entregue — urgente.
+        const { count: late, error: lateErr } = await db
+          .from("sales_orders")
+          .select("*", { count: "exact", head: true })
+          .eq("tenant_id", tenantId)
+          .in("status", ["pending", "confirmed", "in_production"])
+          .lt("expected_delivery", today);
+        if (!lateErr) {
+          const n = late ?? 0;
+          pushAlert(alerts, details, MENU_ALERT_PATHS.salesOrders, n, "urgent", {
+            detailId: "sales.orders.late",
+            detailLabel: countLabel(n, "pedido de venda atrasado", "pedidos de venda atrasados"),
+          });
+        }
+        // Expedido/entregue sem NF (sem nota e sem fechamento de faturamento) — urgente: dinheiro parado.
+        const { data: shippedRows, error: shippedErr } = await db
+          .from("sales_orders")
+          .select("id")
+          .eq("tenant_id", tenantId)
+          .is("billing_closure", null)
+          .in("status", ["shipped", "delivered"])
+          .gte("order_date", "2026-11-01");
+        if (!shippedErr) {
+          const ids = ((shippedRows ?? []) as { id: string }[]).map((r) => r.id);
+          let n = 0;
+          if (ids.length) {
+            const { data: withNf } = await admin
+              .from("nfes")
+              .select("sales_order_id")
+              .eq("tenant_id", tenantId)
+              .in("sales_order_id", ids)
+              .in("status", ["authorized", "processing", "pending"]);
+            const has = new Set(
+              ((withNf ?? []) as { sales_order_id: string | null }[]).map((r) => r.sales_order_id)
+            );
+            n = ids.filter((id) => !has.has(id)).length;
+          }
+          pushAlert(alerts, details, MENU_ALERT_PATHS.fiscalInvoicing, n, "urgent", {
+            detailId: "sales.orders.delivered-without-nf",
+            detailLabel: countLabel(n, "pedido entregue sem NF", "pedidos entregues sem NF"),
+          });
+        }
+      })()
+    );
+  }
+
   if (access.pcp) {
     tasks.push(
       (async () => {

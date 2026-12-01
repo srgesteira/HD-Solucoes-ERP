@@ -3,7 +3,9 @@
   "devCommand": "pnpm run dev",
   "installCommand": "pnpm install",
   "framework": "nextjs",
-  "regions": ["gru1"],
+  "regions": [
+    "gru1"
+  ],
   "crons": [
     {
       "path": "/api/alerts/finance-digest",
@@ -16,6 +18,10 @@
     {
       "path": "/api/faturamento/entrada/inbox/sync-bling",
       "schedule": "30 10 * * *"
+    },
+    {
+      "path": "/api/agent/pendencias-erp",
+      "schedule": "40 10 * * 1-5"
     }
   ]
 }

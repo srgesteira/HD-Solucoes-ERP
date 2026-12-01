@@ -156,6 +156,8 @@ export async function loadDataHealthIssues(
       .select("*", { count: "exact", head: true })
       .eq("tenant_id", tenantId)
       .eq("is_active", true)
+      // Lead/contato da prospecção não é cliente: só quem compra precisa de CNPJ/endereço para NF.
+      .eq("crm_stage" as never, "cliente")
       .or("document.is.null,document.eq.")
   );
   if (customersNoDoc > 0) {
@@ -164,18 +166,19 @@ export async function loadDataHealthIssues(
       .select("id, name, document")
       .eq("tenant_id", tenantId)
       .eq("is_active", true)
+      .eq("crm_stage" as never, "cliente")
       .or("document.is.null,document.eq.")
       .limit(AFFECTED_ITEM_LIMIT);
     const items = (rows ?? []).map((c) => ({
       id: c.id,
       label: c.name?.trim() || "Cliente sem nome",
-      href: "/customers",
+      href: `/customers/${c.id}`,
     }));
     issues.push({
       rule_id: "customers_without_document",
       module: "Vendas · Faturamento",
       severity: "blocker",
-      title: "Clientes ativos sem CNPJ/CPF",
+      title: "Clientes (que compram) sem CNPJ/CPF",
       impact: "Não é possível emitir NF-e/NFS-e para o cliente sem documento.",
       count: customersNoDoc,
       href: "/customers",
@@ -190,6 +193,8 @@ export async function loadDataHealthIssues(
       .select("*", { count: "exact", head: true })
       .eq("tenant_id", tenantId)
       .eq("is_active", true)
+      // Lead/contato da prospecção não é cliente: só quem compra precisa de CNPJ/endereço para NF.
+      .eq("crm_stage" as never, "cliente")
       .or("address.is.null,address.eq.")
   );
   if (customersNoAddress > 0) {
@@ -198,12 +203,13 @@ export async function loadDataHealthIssues(
       .select("id, name")
       .eq("tenant_id", tenantId)
       .eq("is_active", true)
+      .eq("crm_stage" as never, "cliente")
       .or("address.is.null,address.eq.")
       .limit(AFFECTED_ITEM_LIMIT);
     const items = (rows ?? []).map((c) => ({
       id: c.id,
       label: c.name?.trim() || "Cliente sem nome",
-      href: "/customers",
+      href: `/customers/${c.id}`,
     }));
     issues.push({
       rule_id: "customers_without_address",
