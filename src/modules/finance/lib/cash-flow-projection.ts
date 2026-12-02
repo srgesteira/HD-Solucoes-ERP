@@ -236,7 +236,9 @@ export async function computeCashFlowProjection(
     )
     .eq("tenant_id", tenantId)
     .eq("is_suggestion", false)
-    .eq("status", "confirmed");
+    // "sent" = PC enviado ao fornecedor (compromisso firme); "partial" = recebido em parte.
+    // Mesmo conjunto da view de disponibilidade de estoque.
+    .in("status", ["confirmed", "sent", "partial"]);
 
   if (pErr) {
     throw new Error("Compras: " + pErr.message);
