@@ -199,6 +199,59 @@ async function postHandler(request: NextRequest) {
     return null;
   };
 
+  // Títulos já lançados como PAGOS direto (sem movimento financeiro), ex.: retirada lançada como
+  // "conta a pagar paga", tarifa, ou rendimento somado num lançamento do mês com a data na nota.
+  const pagoUsados = new Set<string>();
+  const brl = (n: number) => n.toFixed(2).replace(".", ",");
+  const jaPago = async (data: string, valor: number): Promise<string | null> => {
+    const abs = Math.abs(valor);
+    const de = addDays(data, -5);
+    const ate = addDays(data, 5);
+    type Pago = { id: string; description: string | null; notes: string | null; valor: number; quando: string | null };
+    let rows: Pago[] = [];
+    if (valor < 0) {
+      const { data: r } = await admin
+        .from("accounts_payable")
+        .select("id, description, notes, original_amount, payment_date")
+        .eq("tenant_id", tenant)
+        .eq("status", "paid")
+        .gte("payment_date", addDays(data, -40))
+        .lte("payment_date", addDays(data, 40));
+      rows = (r ?? []).map((x) => ({ id: x.id, description: x.description, notes: x.notes, valor: Number(x.original_amount ?? 0), quando: x.payment_date }));
+    } else {
+      const { data: r } = await admin
+        .from("receivables")
+        .select("id, description, client_name, notes, paid_amount, original_amount, payment_date")
+        .eq("tenant_id", tenant)
+        .eq("status", "paid")
+        .gte("payment_date", addDays(data, -40))
+        .lte("payment_date", addDays(data, 40));
+      rows = (r ?? []).map((x) => ({
+        id: x.id,
+        description: `${x.client_name ?? ""} ${x.description ?? ""}`.trim(),
+        notes: x.notes,
+        valor: Number(x.paid_amount ?? x.original_amount ?? 0),
+        quando: x.payment_date,
+      }));
+    }
+    // 1) mesmo valor, pago em até 5 dias da data do extrato
+    const um = rows
+      .filter((x) => !pagoUsados.has(x.id) && x.quando && x.quando >= de && x.quando <= ate && Math.abs(money(x.valor) - abs) < 0.01)
+      .sort((a, b) => dist(String(a.quando), data) - dist(String(b.quando), data))[0];
+    if (um) {
+      pagoUsados.add(um.id);
+      return String(um.description ?? "");
+    }
+    // 2) lançamento agregado do mês: a nota cita o valor e a data da linha (ex.: "0,46 (11/11)")
+    const ddmm = `${data.slice(8, 10)}/${data.slice(5, 7)}`;
+    const agregado = rows.find((x) => {
+      const n = String(x.notes ?? "");
+      return n.includes(brl(abs)) && n.includes(ddmm);
+    });
+    if (agregado) return `${agregado.description ?? ""} (agregado)`.trim();
+    return null;
+  };
+
   for (const l of linhas) {
     const data = String(l?.data ?? "").slice(0, 10);
     const valor = money(l?.valor);
@@ -225,7 +278,7 @@ async function postHandler(request: NextRequest) {
         (c) => !usados.has(c.id) && Math.abs(money(c.current_amount) - abs) < 0.01
       );
       if (iguais.length === 0) {
-        const ja = jaLancado(data, valor);
+        const ja = jaLancado(data, valor) ?? (await jaPago(data, valor));
         if (ja) ja_conciliados.push({ data, valor, descricao, no_erp: ja });
         else sem_par.push({ data, valor, descricao });
         continue;
@@ -274,7 +327,7 @@ async function postHandler(request: NextRequest) {
           Math.abs(money(Number(c.current_amount ?? 0) - Number(c.paid_amount ?? 0)) - abs) < 0.01
       );
       if (iguais.length === 0) {
-        const ja = jaLancado(data, valor);
+        const ja = jaLancado(data, valor) ?? (await jaPago(data, valor));
         if (ja) ja_conciliados.push({ data, valor, descricao, no_erp: ja });
         else sem_par.push({ data, valor, descricao });
         continue;
