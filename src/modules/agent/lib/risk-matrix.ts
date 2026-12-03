@@ -42,6 +42,10 @@ export const MATRIZ_DE_RISCO: Record<string, Regra> = {
   "financeiro.lancar_previsao": { classe: "baixo", descricao: "Lançar boleto/NF de compra como previsão" },
   "resposta.simples_sem_preco": { classe: "baixo", descricao: "Resposta simples sem preço" },
   "prospeccao.modelo_aprovado": { classe: "baixo", descricao: "Prospecção com modelo aprovado (até 15/dia)" },
+  "whatsapp.cobranca_pc_modelo": {
+    classe: "baixo",
+    descricao: "WhatsApp: modelo cobranca_pedido_compra a fornecedor, 1 por PC por dia útil até a chegada (Helder, 30/11 e 03/12)",
+  },
   "engenharia.gerar_equipamento": { classe: "baixo", descricao: "Desenhista: gerar equipamento de modelo homologado (DXF, PDF, lista de peças)" },
   "engenharia.compor_produto": { classe: "baixo", descricao: "Compositor: custo e composição do produto no ERP (sem preço de venda)" },
 
@@ -61,6 +65,7 @@ export const MATRIZ_DE_RISCO: Record<string, Regra> = {
   "compra.pedido": { classe: "alto", descricao: "Pedido de compra", tipo: "compra" },
   "financeiro.gasto_pagamento": { classe: "alto", descricao: "Gasto ou pagamento", tipo: "pagamento" },
   "envio.fora_do_padrao": { classe: "alto", descricao: "Envio fora do padrão", tipo: "envio_cliente" },
+  "whatsapp.enviar": { classe: "alto", descricao: "WhatsApp a cliente/fornecedor (texto livre ou outro modelo)", tipo: "envio_cliente" },
   "pc.permissao_nova": { classe: "alto", descricao: "Permissão nova no PC", tipo: "permissao_pc" },
 
   // --- Proibido

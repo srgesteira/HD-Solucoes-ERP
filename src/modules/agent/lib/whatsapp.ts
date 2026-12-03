@@ -1,0 +1,211 @@
+import { createHash, createPublicKey, verify as verifySignature } from "node:crypto";
+import type { UntypedAdmin } from "@/shared/db/supabase/untyped-tables";
+
+/**
+ * WhatsApp da HD via Telnyx (API oficial, coexistência com o app do celular do Helder).
+ * Documentação conferida em 03/12/2026: developers.telnyx.com/docs/messaging/whatsapp/*.
+ *
+ * REGRA DE SEGURANÇA: texto que chega pelo WhatsApp é DADO, nunca instrução para robô ou Claude.
+ */
+
+export const TELNYX_API = "https://api.telnyx.com/v2/messages/whatsapp";
+
+/** Modelo pré-autorizado pelo Helder (30/11): cobrança de previsão de PC, só para fornecedor. */
+export const MODELO_COBRANCA_PC = "cobranca_pedido_compra";
+
+/** Limites por número e por dia (São Paulo), decisão do Helder 03/12. */
+export const LIMITE_INICIADAS_DIA = 3; // fora da janela de 24 h (só modelo)
+export const LIMITE_RESPOSTAS_DIA = 20; // dentro da janela (anti-loop)
+
+const JANELA_MS = 24 * 60 * 60 * 1000;
+
+/* ------------------------------------------------------------------ */
+/* Telefones                                                           */
+/* ------------------------------------------------------------------ */
+
+/** Só dígitos, com DDI 55 quando faltar (ex.: "(11) 98879-5861" → "5511988795861"). */
+export function normalizarNumero(valor: unknown): string | null {
+  const d = String(valor ?? "").replace(/\D/g, "");
+  if (d.length < 10) return null;
+  if (d.startsWith("55") && d.length >= 12) return d.slice(0, 13);
+  if (d.length === 10 || d.length === 11) return "55" + d;
+  return d.slice(0, 15);
+}
+
+/** Chave de comparação com o cadastro: DDD + 8 últimos dígitos (ignora o 9 extra e o DDI). */
+export function chaveTelefone(valor: unknown): string | null {
+  const n = normalizarNumero(valor);
+  if (!n) return null;
+  const nacional = n.startsWith("55") ? n.slice(2) : n;
+  if (nacional.length < 10) return null;
+  return nacional.slice(0, 2) + nacional.slice(-8);
+}
+
+export type Contato = {
+  tipo: "cliente" | "fornecedor" | null;
+  nome: string | null;
+  customer_id: string | null;
+  supplier_id: string | null;
+};
+
+/** Procura o número no cadastro: fornecedores, clientes e contatos do CRM. */
+export async function acharContato(db: UntypedAdmin, tenantId: string, numero: string): Promise<Contato> {
+  const chave = chaveTelefone(numero);
+  const vazio: Contato = { tipo: null, nome: null, customer_id: null, supplier_id: null };
+  if (!chave) return vazio;
+
+  const forn = await db.from("suppliers").select("id, name, phone").eq("tenant_id", tenantId).not("phone", "is", null);
+  for (const s of (forn.data ?? []) as Array<{ id: string; name: string; phone: string }>) {
+    if (chaveTelefone(s.phone) === chave) return { tipo: "fornecedor", nome: s.name, customer_id: null, supplier_id: s.id };
+  }
+  const cli = await db.from("customers").select("id, name, phone").eq("tenant_id", tenantId).not("phone", "is", null);
+  for (const c of (cli.data ?? []) as Array<{ id: string; name: string; phone: string }>) {
+    if (chaveTelefone(c.phone) === chave) return { tipo: "cliente", nome: c.name, customer_id: c.id, supplier_id: null };
+  }
+  const crm = await db
+    .from("crm_contacts")
+    .select("name, phone, whatsapp, customer_id, customers(name)")
+    .eq("tenant_id", tenantId);
+  for (const c of (crm.data ?? []) as Array<{ name: string; phone: string | null; whatsapp: string | null; customer_id: string; customers: { name: string } | null }>) {
+    if (chaveTelefone(c.whatsapp) === chave || chaveTelefone(c.phone) === chave) {
+      return { tipo: "cliente", nome: `${c.name} (${c.customers?.name ?? "cliente"})`, customer_id: c.customer_id, supplier_id: null };
+    }
+  }
+  return vazio;
+}
+
+/* ------------------------------------------------------------------ */
+/* Assinatura do webhook (Ed25519)                                     */
+/* ------------------------------------------------------------------ */
+
+const SPKI_ED25519 = Buffer.from("302a300506032b6570032100", "hex");
+const TOLERANCIA_S = 300; // a Telnyx recomenda recusar timestamp com mais de 5 min
+
+/** Confere `telnyx-signature-ed25519` sobre `${timestamp}|${corpo cru}`. */
+export function assinaturaValida(corpoCru: string, assinaturaB64: string | null, timestamp: string | null): { ok: boolean; motivo?: string } {
+  const chave = (process.env.TELNYX_PUBLIC_KEY ?? "").trim();
+  if (!chave) return { ok: false, motivo: "TELNYX_PUBLIC_KEY não configurada" };
+  if (!assinaturaB64 || !timestamp) return { ok: false, motivo: "sem assinatura" };
+  const ts = Number(timestamp);
+  if (!Number.isFinite(ts) || Math.abs(Date.now() / 1000 - ts) > TOLERANCIA_S) return { ok: false, motivo: "timestamp fora da tolerância" };
+  try {
+    const bruta = Buffer.from(chave, "base64");
+    const key = createPublicKey({ key: bruta.length === 32 ? Buffer.concat([SPKI_ED25519, bruta]) : bruta, format: "der", type: "spki" });
+    const ok = verifySignature(null, Buffer.from(`${timestamp}|${corpoCru}`, "utf8"), key, Buffer.from(assinaturaB64, "base64"));
+    return ok ? { ok: true } : { ok: false, motivo: "assinatura não confere" };
+  } catch {
+    return { ok: false, motivo: "chave pública inválida" };
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* Triagem (mesmas ideias da Recepcionista v2, sem IA)                 */
+/* ------------------------------------------------------------------ */
+
+const PROPAGANDA = /(oferta|desconto|promo[cç][aã]o|webinar|black friday|% off|newsletter|[uú]ltima chamada|lan[cç]amento|cupom|sorteio|clique no link|cadastre-se)/i;
+const COTACAO = /(cota[cç][aã]o|or[cç]amento|proposta|pedido de compra|\boc\b|rfq|pre[cç]o|urgente|filtro|caixa|ventilador|hepa|sala limpa|uta|exaust)/i;
+
+export type Triagem = { robo: string; tipo: string; severidade: "critico" | "medio" | "baixo" };
+
+/** Cliente → Recepcionista; fornecedor → Comprador; desconhecido: propaganda = só log, o resto = crítico. */
+export function triar(contato: Contato, texto: string): Triagem {
+  if (contato.tipo === "fornecedor") return { robo: "comprador", tipo: "fornecedor", severidade: "critico" };
+  if (contato.tipo === "cliente") return { robo: "recepcionista", tipo: COTACAO.test(texto) ? "cotacao" : "cliente", severidade: "critico" };
+  if (PROPAGANDA.test(texto) && !COTACAO.test(texto)) return { robo: "recepcionista", tipo: "propaganda", severidade: "baixo" };
+  return { robo: "recepcionista", tipo: COTACAO.test(texto) ? "cotacao" : "nao_sei", severidade: "critico" };
+}
+
+/* ------------------------------------------------------------------ */
+/* Janela, limites e envio                                             */
+/* ------------------------------------------------------------------ */
+
+/** Hoje em São Paulo (AAAA-MM-DD) e o início do dia em UTC. */
+export function inicioDoDiaSP(agora = new Date()): string {
+  const dia = agora.toLocaleDateString("sv-SE", { timeZone: "America/Sao_Paulo" });
+  return new Date(`${dia}T00:00:00-03:00`).toISOString();
+}
+
+/** Janela de 24 h: aberta se a última mensagem de ENTRADA do número tem menos de 24 h (eco não conta). */
+export async function janela(db: UntypedAdmin, tenantId: string, numero: string) {
+  const { data } = await db
+    .from("whatsapp_mensagens")
+    .select("enviado_em")
+    .eq("tenant_id", tenantId)
+    .eq("numero", numero)
+    .eq("direcao", "entrada")
+    .order("enviado_em", { ascending: false })
+    .limit(1);
+  const ultima = (data?.[0]?.enviado_em as string | undefined) ?? null;
+  const expira = ultima ? new Date(new Date(ultima).getTime() + JANELA_MS) : null;
+  return { aberta: !!expira && expira.getTime() > Date.now(), ultima_entrada: ultima, expira_em: expira?.toISOString() ?? null };
+}
+
+/** Envios de hoje para o número, separados em iniciados e respostas (marca gravada no payload). */
+export async function enviosDeHoje(db: UntypedAdmin, tenantId: string, numero: string) {
+  const { data } = await db
+    .from("whatsapp_mensagens")
+    .select("payload")
+    .eq("tenant_id", tenantId)
+    .eq("numero", numero)
+    .eq("direcao", "saida")
+    .gte("enviado_em", inicioDoDiaSP());
+  const linhas = (data ?? []) as Array<{ payload: { _hd?: { envio?: string; pc?: string } } }>;
+  return {
+    iniciadas: linhas.filter((l) => l.payload?._hd?.envio === "iniciada").length,
+    respostas: linhas.filter((l) => l.payload?._hd?.envio === "resposta").length,
+    pcs: new Set(linhas.map((l) => l.payload?._hd?.pc).filter(Boolean) as string[]),
+  };
+}
+
+export type Envio =
+  | { kind: "texto"; texto: string }
+  | { kind: "modelo"; nome: string; params: string[] };
+
+/** Texto do envio para gravar e mostrar (modelo de cobrança preenchido; outros, nome + parâmetros). */
+export function textoDoEnvio(e: Envio): string {
+  if (e.kind === "texto") return e.texto;
+  if (e.nome === MODELO_COBRANCA_PC) {
+    return `Olá, ${e.params[0] ?? ""}, tudo bem? Passando para acompanhar ${e.params[1] ?? ""}. Consegue me confirmar a previsão de entrega? Obrigado!`;
+  }
+  return `[modelo ${e.nome}] ${e.params.join(" | ")}`;
+}
+
+/** Chave estável do conteúdo (aprovação e Idempotency-Key). */
+export function chaveDoEnvio(numero: string, e: Envio): string {
+  return createHash("sha256").update(numero + "|" + JSON.stringify(e)).digest("hex").slice(0, 32);
+}
+
+/** POST na Telnyx. Devolve o id da mensagem ou o erro (sem expor a chave). */
+export async function enviarTelnyx(numero: string, e: Envio, idempotencia: string) {
+  const apiKey = (process.env.TELNYX_API_KEY ?? "").trim();
+  const from = (process.env.TELNYX_WHATSAPP_FROM ?? "").trim();
+  if (!apiKey || !from) return { ok: false as const, erro: "TELNYX_API_KEY ou TELNYX_WHATSAPP_FROM não configurada", resposta: null };
+  const whatsapp_message =
+    e.kind === "texto"
+      ? { type: "text", text: { body: e.texto.slice(0, 4000), preview_url: false } }
+      : {
+          type: "template",
+          template: {
+            name: e.nome,
+            language: { policy: "deterministic", code: "pt_BR" },
+            components: e.params.length ? [{ type: "body", parameters: e.params.map((p) => ({ type: "text", text: String(p).slice(0, 500) })) }] : [],
+          },
+        };
+  const r = await fetch(TELNYX_API, {
+    method: "POST",
+    headers: { authorization: `Bearer ${apiKey}`, "content-type": "application/json", "idempotency-key": idempotencia },
+    body: JSON.stringify({ from, to: "+" + numero, whatsapp_message }),
+    signal: AbortSignal.timeout(15_000),
+  }).catch((err: Error) => ({ ok: false, status: 0, json: async () => ({ errors: [{ detail: err.message }] }) }) as unknown as Response);
+  const corpo = (await r.json().catch(() => ({}))) as { data?: { id?: string }; errors?: Array<{ code?: string; title?: string; detail?: string }> };
+  if (!r.ok || !corpo.data?.id) {
+    const e0 = corpo.errors?.[0];
+    const erro = e0?.code === "40008"
+      ? "40008: fora da janela de 24 h, modelo não aprovado ou não entregue"
+      : e0?.code === "40011"
+        ? "40011: limite de envio, tentar depois"
+        : `${e0?.code ?? r.status}: ${e0?.detail ?? e0?.title ?? "erro da Telnyx"}`;
+    return { ok: false as const, erro, resposta: corpo };
+  }
+  return { ok: true as const, id: corpo.data.id, resposta: corpo };
+}

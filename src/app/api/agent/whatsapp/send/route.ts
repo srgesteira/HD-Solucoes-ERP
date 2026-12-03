@@ -1,0 +1,165 @@
+import { NextRequest } from "next/server";
+import { apiError, apiOk } from "@/modules/core/lib/http";
+import { authenticateAgent, comLogDoRobo, writeAuditLog } from "@/modules/agent/lib/governance";
+import { exigirAprovacao } from "@/modules/agent/lib/approvals";
+import { lerFeriados } from "@/modules/agent/lib/feriados";
+import { dentroDoHorarioUtil } from "@/modules/agent/lib/tempo-util";
+import {
+  acharContato,
+  chaveDoEnvio,
+  enviarTelnyx,
+  enviosDeHoje,
+  janela,
+  LIMITE_INICIADAS_DIA,
+  LIMITE_RESPOSTAS_DIA,
+  MODELO_COBRANCA_PC,
+  normalizarNumero,
+  textoDoEnvio,
+  type Envio,
+} from "@/modules/agent/lib/whatsapp";
+
+export const dynamic = "force-dynamic";
+export const runtime = "nodejs";
+export const maxDuration = 30;
+
+/**
+ * POST /api/agent/whatsapp/send  (robô, token próprio ou chave antiga + x-robo)
+ *   { to, texto }                                   texto livre (só com a janela de 24 h aberta)
+ *   { to, template: { name, params: [...] }, pc? }  modelo aprovado na Meta
+ *   aprovacao_id?                                   pedido aprovado em /aprovacoes (mesmo conteúdo)
+ *
+ * Travas no servidor, nesta ordem:
+ *  1. dia útil, 7h–17h30 (São Paulo), fora de feriado;
+ *  2. texto livre só se a última ENTRADA do número tem < 24 h (eco do celular não conta);
+ *  3. limite por número/dia: 3 iniciadas (fora da janela) e 20 respostas (dentro da janela);
+ *  4. pré-autorizado só o modelo cobranca_pedido_compra, só para FORNECEDOR do cadastro, com o PC
+ *     informado, PC ainda não recebido nem cancelado, 1 cobrança por PC por dia útil;
+ *  5. qualquer outro envio → fila de aprovações (202). Aprovado, o robô chama de novo com aprovacao_id
+ *     e as travas 1–3 são conferidas de novo nessa hora.
+ * Tudo vai para whatsapp_mensagens e agent_audit_log.
+ */
+
+const recusa = async (db: Parameters<typeof writeAuditLog>[0], tenantId: string, agentId: string | null, motivo: string, status: number, input: unknown) => {
+  await writeAuditLog(db, { tenantId, agentId, action: "whatsapp.enviar", outcome: "recusado", actor: "sistema", error: motivo, input });
+  return apiError(motivo, status);
+};
+
+async function postHandler(request: NextRequest) {
+  const auth = await authenticateAgent(request, "whatsapp.enviar");
+  if (!auth.ok) return auth.response;
+  const { db, tenantId } = auth;
+  const agentId = auth.agent?.id ?? null;
+  const roboSlug = auth.agent?.slug ?? "hd_central";
+
+  let b: Record<string, unknown>;
+  try {
+    b = (await request.json()) as Record<string, unknown>;
+  } catch {
+    return apiError("Corpo JSON inválido.", 400);
+  }
+  const numero = normalizarNumero(b.to);
+  if (!numero) return apiError("Informe 'to' (número com DDD).", 400);
+
+  let envio: Envio;
+  const tpl = b.template as { name?: unknown; params?: unknown } | undefined;
+  if (tpl && typeof tpl === "object") {
+    const nome = String(tpl.name ?? "").trim();
+    if (!/^[a-z0-9_]{1,512}$/.test(nome)) return apiError("template.name inválido.", 400);
+    const params = Array.isArray(tpl.params) ? tpl.params.map((x) => String(x ?? "").trim()) : [];
+    envio = { kind: "modelo", nome, params };
+  } else if (typeof b.texto === "string" && b.texto.trim()) {
+    envio = { kind: "texto", texto: b.texto.trim().slice(0, 4000) };
+  } else {
+    return apiError("Informe 'texto' ou 'template'.", 400);
+  }
+  const pc = typeof b.pc === "string" ? (b.pc.match(/\d+\/\d{4}/)?.[0] ?? null) : null;
+  const entrada = { numero, tipo: envio.kind, modelo: envio.kind === "modelo" ? envio.nome : null, pc };
+
+  // 1. Horário útil
+  if (!dentroDoHorarioUtil(new Date(), await lerFeriados(db))) {
+    return recusa(db, tenantId, agentId, "Fora do horário: WhatsApp só em dia útil, das 7h às 17h30.", 403, entrada);
+  }
+
+  const [contato, jan, hoje] = await Promise.all([acharContato(db, tenantId, numero), janela(db, tenantId, numero), enviosDeHoje(db, tenantId, numero)]);
+
+  // 2. Janela de 24 h
+  if (envio.kind === "texto" && !jan.aberta) {
+    return recusa(db, tenantId, agentId, "Fora da janela de 24 h: o contato não escreveu nas últimas 24 h. Use um modelo aprovado.", 409, entrada);
+  }
+
+  // 3. Limites do dia
+  const tipoEnvio = jan.aberta ? "resposta" : "iniciada";
+  if (tipoEnvio === "iniciada" && hoje.iniciadas >= LIMITE_INICIADAS_DIA) {
+    return recusa(db, tenantId, agentId, `Limite: ${LIMITE_INICIADAS_DIA} mensagens iniciadas por número por dia.`, 429, entrada);
+  }
+  if (tipoEnvio === "resposta" && hoje.respostas >= LIMITE_RESPOSTAS_DIA) {
+    return recusa(db, tenantId, agentId, `Limite: ${LIMITE_RESPOSTAS_DIA} respostas por número por dia (anti-loop).`, 429, entrada);
+  }
+
+  // 4. Cobrança de PC pré-autorizada
+  let aprovacaoId: string | null = null;
+  const cobranca = envio.kind === "modelo" && envio.nome === MODELO_COBRANCA_PC;
+  if (cobranca) {
+    if (contato.tipo !== "fornecedor" || !contato.supplier_id) {
+      return recusa(db, tenantId, agentId, "O modelo de cobrança de PC só vai para número de fornecedor do cadastro.", 403, entrada);
+    }
+    if (!pc) return recusa(db, tenantId, agentId, "Informe 'pc' (ex.: \"53/2026\") para a cobrança.", 400, entrada);
+    const { data: po } = await db
+      .from("purchase_orders")
+      .select("id, status")
+      .eq("tenant_id", tenantId)
+      .eq("supplier_id", contato.supplier_id)
+      .eq("po_number", pc)
+      .maybeSingle();
+    if (!po) return recusa(db, tenantId, agentId, `PC ${pc} não encontrado para ${contato.nome}.`, 404, entrada);
+    if (["received", "cancelled"].includes(String(po.status))) {
+      return recusa(db, tenantId, agentId, `PC ${pc} já está '${po.status}': nada a cobrar.`, 409, entrada);
+    }
+    if (hoje.pcs.has(pc)) return recusa(db, tenantId, agentId, `PC ${pc} já foi cobrado hoje (1 por dia útil).`, 429, entrada);
+  } else {
+    // 5. Qualquer outro envio passa pela fila de aprovações
+    const texto = textoDoEnvio(envio);
+    const aprov = await exigirAprovacao(request, tenantId, roboSlug, b.aprovacao_id, {
+      acao: "whatsapp.enviar",
+      tipo: "envio_cliente",
+      resumo: `WhatsApp para ${contato.nome ?? "+" + numero}: ${texto.replace(/\s+/g, " ").slice(0, 120)}`,
+      dados: { numero, contato: contato.nome, tipo_contato: contato.tipo, envio, texto },
+      chave: `wa:${chaveDoEnvio(numero, envio)}`,
+    });
+    if (!aprov.ok) return aprov.response;
+    aprovacaoId = aprov.approvalId;
+  }
+
+  // Envio
+  const dia = new Date().toLocaleDateString("sv-SE", { timeZone: "America/Sao_Paulo" });
+  const r = await enviarTelnyx(numero, envio, `${chaveDoEnvio(numero, envio)}-${dia}`);
+  const marca = { _hd: { envio: tipoEnvio, pc: cobranca ? pc : null, robo: roboSlug, aprovacao_id: aprovacaoId } };
+  await db.from("whatsapp_mensagens").insert({
+    tenant_id: tenantId,
+    telnyx_message_id: r.ok ? r.id : `erro:${chaveDoEnvio(numero, envio)}:${Date.now()}`,
+    direcao: "saida",
+    numero,
+    nome_contato: contato.nome,
+    texto: textoDoEnvio(envio),
+    tipo: envio.kind === "modelo" ? "template" : "text",
+    status: r.ok ? "enviado" : `falhou ${r.erro}`.slice(0, 200),
+    enviado_em: new Date().toISOString(),
+    customer_id: contato.customer_id,
+    supplier_id: contato.supplier_id,
+    payload: { ...marca, resposta: r.resposta },
+  });
+  await writeAuditLog(db, {
+    tenantId,
+    agentId,
+    action: "whatsapp.enviar",
+    outcome: r.ok ? "ok" : "erro",
+    input: entrada,
+    result: r.ok ? { telnyx_id: r.id, envio: tipoEnvio } : null,
+    error: r.ok ? null : r.erro,
+    approvalId: aprovacaoId,
+  });
+  if (!r.ok) return apiError(`Telnyx recusou: ${r.erro}`, 502);
+  return apiOk({ ok: true, id: r.id, envio: tipoEnvio, contato: contato.nome, pre_autorizado: cobranca });
+}
+
+export const POST = comLogDoRobo("whatsapp", "hd_central", postHandler);

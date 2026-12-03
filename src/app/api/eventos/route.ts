@@ -190,6 +190,18 @@ export async function POST(request: NextRequest) {
     }
   }
 
+  // WhatsApp: liga as mensagens de entrada ainda sem evento ao evento do contato (novo ou o aberto).
+  // Assim elas saem de /api/agent/whatsapp/pendentes e o Catch-up não as entrega de novo.
+  if (id && dedupe.startsWith("wa:")) {
+    await auth.db
+      .from("whatsapp_mensagens")
+      .update({ evento_id: id })
+      .eq("tenant_id", auth.tenantId)
+      .eq("numero", dedupe.slice(3))
+      .eq("direcao", "entrada")
+      .is("evento_id", null);
+  }
+
   await writeAuditLog(auth.db, {
     tenantId: auth.tenantId,
     agentId: agent?.id ?? null,
