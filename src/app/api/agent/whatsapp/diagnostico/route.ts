@@ -12,6 +12,7 @@ export const maxDuration = 30;
  * Consulta a Telnyx e devolve o estado do número WhatsApp da HD:
  *   - GET /v2/whatsapp/phone_numbers/{+E164}  → status, coexistence_state, is_on_biz_app, sync_progress, quality_rating...
  *     (se der 404, procura na lista /v2/whatsapp/phone_numbers)
+ *   - GET /v2/whatsapp/message_templates        → modelos e status de aprovação na Meta
  *   - GET /v2/messaging_profiles               → perfis e webhook de cada um. O message.echo (Helder respondendo
  *     pelo app) SÓ vai para o webhook do Messaging Profile do número; o webhook da WABA não recebe eco.
  * Nunca devolve a chave da Telnyx.
@@ -76,6 +77,17 @@ async function getHandler(request: NextRequest) {
     whitelisted_destinations: p.whitelisted_destinations ?? null,
   }));
 
+  // Modelos (Meta) da conta: status de aprovação (APPROVED, PENDING, REJECTED...) e motivo da recusa.
+  const tpl = await telnyx(`/whatsapp/message_templates?page[size]=100`, apiKey);
+  const modelos = ((tpl.corpo?.data ?? []) as J[]).map((m) => ({
+    id: m.id ?? m.template_id ?? null,
+    nome: m.name,
+    idioma: m.language ?? null,
+    categoria: m.category ?? null,
+    status: m.status ?? null,
+    motivo_recusa: m.rejection_reason ?? null,
+  }));
+
   const estado = (n?.coexistence_state ?? null) as string | null;
   return apiOk({
     numero: e164,
@@ -98,7 +110,8 @@ async function getHandler(request: NextRequest) {
           created_at: n.created_at ?? null,
         }
       : null,
-    erros: { retrieve: um.erro ?? null, lista: listaErro ?? null, messaging_profiles: perfis.erro ?? null },
+    erros: { retrieve: um.erro ?? null, lista: listaErro ?? null, messaging_profiles: perfis.erro ?? null, modelos: tpl.erro ?? null },
+    modelos,
     messaging_profiles: listaPerfis,
     eco_do_celular:
       "message.echo só chega no webhook do Messaging Profile atribuído ao número (não no webhook da WABA). " +
