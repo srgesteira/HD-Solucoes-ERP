@@ -1,14 +1,16 @@
 /**
  * Modelos de follow-up de orçamento (Plano SOL, regra do relógio).
- * O robô só envia quando:
- *   1) MODELOS_APROVADOS = true (Helder aprovou o texto), e
- *   2) a variável FOLLOWUP_INICIO (AAAA-MM-DD) está definida no ambiente — vale só para orçamentos
- *      enviados a partir dessa data (os antigos ficam com o Helder).
+ * O robô só envia quando MODELOS_APROVADOS = true (Helder aprovou A, B e C em 04/12/2026) e só para
+ * orçamentos enviados a partir de FOLLOWUP_INICIO (env, ou o padrão abaixo); os antigos ficam com o Helder.
  * Cadência: toque 1 em +5 d.u. do envio, toque 2 em +10 d.u.; depois "frio" (retomar em 30 dias).
  * Sempre no fio do orçamento (resposta ao e-mail enviado), sem assinatura manual (o ERP põe a da HD).
  */
 
-export const MODELOS_APROVADOS = false;
+export const MODELOS_APROVADOS = true;
+
+/** Início do follow-up automático (orçamentos enviados a partir desta data). Env FOLLOWUP_INICIO sobrepõe. */
+export const FOLLOWUP_INICIO_PADRAO = "2026-12-05";
+export const followupInicio = () => (process.env.FOLLOWUP_INICIO ?? "").trim() || FOLLOWUP_INICIO_PADRAO;
 
 export type Toque = 1 | 2;
 

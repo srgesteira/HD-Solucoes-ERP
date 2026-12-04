@@ -7,7 +7,7 @@ import { todayIsoSaoPaulo } from "@/shared/utils/date";
 import { authenticateAgent, comLogDoRobo, travaEfeitoExternoDoRobo } from "@/modules/agent/lib/governance";
 import { lerFeriados } from "@/modules/agent/lib/feriados";
 import { ETAPAS, criarCalendario, montarRelogio, textoRelogio, PRAZO, type Etapa } from "@/modules/agent/lib/relogio";
-import { MODELOS, MODELOS_APROVADOS, primeiroNome, type Toque } from "@/modules/agent/lib/followup-modelos";
+import { MODELOS, MODELOS_APROVADOS, followupInicio, primeiroNome, type Toque } from "@/modules/agent/lib/followup-modelos";
 import { loadTenantMailConfig } from "@/shared/utils/email/load-tenant-mail-config";
 import { acharFio, sendMessage } from "@/modules/agent/lib/zoho-mailbox";
 
@@ -106,7 +106,7 @@ async function registrar(db: UntypedAdmin, tenant: string, b: Record<string, unk
 
 /** Follow-up automático de orçamento: toque 1 (+5 d.u.), toque 2 (+10 d.u.), depois frio 30 dias. */
 async function followups(request: NextRequest, db: UntypedAdmin, tenant: string, b: Record<string, unknown>) {
-  const inicio = (process.env.FOLLOWUP_INICIO ?? "").trim();
+  const inicio = followupInicio();
   const dry = b.dry_run === true;
   if (!dry && (!MODELOS_APROVADOS || !isoOk(inicio))) {
     return apiError("Follow-up automático desligado: falta a aprovação dos modelos (MODELOS_APROVADOS) e/ou FOLLOWUP_INICIO.", 409);

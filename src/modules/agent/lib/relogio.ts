@@ -1,5 +1,6 @@
 import type { UntypedAdmin } from "@/shared/db/supabase/untyped-tables";
 import { lerFeriados } from "@/modules/agent/lib/feriados";
+import { MODELOS_APROVADOS, followupInicio } from "@/modules/agent/lib/followup-modelos";
 
 /**
  * Regra do relógio (Plano SOL — "ciclo fechado", OK do Helder 04/12/2026).
@@ -299,10 +300,10 @@ export async function montarRelogio(db: UntypedAdmin, tenant: string, hoje: stri
     }
     // Dono do follow-up: robô "followup" só depois de ligado (FOLLOWUP_INICIO) e para orçamento enviado
     // a partir dessa data; antes disso a HD Central prepara; orçamento antigo/fora da regra = Helder.
-    const inicio = (process.env.FOLLOWUP_INICIO ?? "").trim();
+    const inicio = followupInicio();
     const dono = ORCAMENTOS_FORA_DO_FOLLOWUP.has(q.quote_number)
       ? "helder"
-      : !/^d{4}-d{2}-d{2}$/.test(inicio)
+      : !MODELOS_APROVADOS
         ? "hd_central"
         : iso(q.updated_at)! >= inicio
           ? "followup"

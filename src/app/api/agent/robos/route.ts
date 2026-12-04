@@ -1,4 +1,4 @@
-import { comLogDoRobo } from "@/modules/agent/lib/governance";
+import { authenticateAgent, comLogDoRobo } from "@/modules/agent/lib/governance";
 import { NextRequest, NextResponse } from "next/server";
 import { createSupabaseAdminClient } from "@/shared/db/supabase/admin";
 import { asUntypedAdmin } from "@/shared/db/supabase/untyped-tables";
@@ -37,11 +37,11 @@ export const runtime = "nodejs";
 type Admin = ReturnType<typeof createSupabaseAdminClient>;
 
 async function resolveTenant(request: NextRequest, admin: Admin): Promise<string | NextResponse> {
-  const key = (process.env.AGENT_API_KEY ?? "").trim();
-  const sent = (request.headers.get("authorization") ?? "").trim().replace(/^bearer\s+/i, "").trim();
-  if (key && sent && sent === key) {
-    const { data } = await admin.from("tenants").select("id").limit(1);
-    return data?.[0]?.id ?? apiError("Tenant não encontrado", 403);
+  void admin;
+  // 05/12/2026: chave legada (com ou sem "Bearer") ou token próprio do robô (hdr_), como nas outras rotas.
+  if ((request.headers.get("authorization") ?? "").trim()) {
+    const a = await authenticateAgent(request, "robos", { skipWindow: true, skipRateLimit: true });
+    return a.ok ? a.tenantId : a.response;
   }
   if (!(await isCurrentUserTenantAdmin())) return apiError("Não autorizado", 401);
   return (await getCurrentTenantId()) ?? apiError("Tenant não encontrado", 403);
