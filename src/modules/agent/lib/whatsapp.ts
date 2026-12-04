@@ -209,3 +209,102 @@ export async function enviarTelnyx(numero: string, e: Envio, idempotencia: strin
   }
   return { ok: true as const, id: corpo.data.id, resposta: corpo };
 }
+
+/* ------------------------------------------------------------------ */
+/* Webhook no formato real da Telnyx: "whatsapp.messages" (corpo Meta) */
+/* ------------------------------------------------------------------ */
+
+type Obj = Record<string, any>; // eslint-disable-line @typescript-eslint/no-explicit-any
+
+/** Mensagem (entrada ou eco) já no formato da tabela, sem tenant/contato. */
+export type MsgWebhook = {
+  direcao: "entrada" | "eco_celular";
+  id: string; // wamid
+  numero: string; // sempre o CONTATO
+  nome_perfil: string | null; // contacts[].profile.name (só na entrada)
+  tipo: string;
+  texto: string | null;
+  enviado_em: string;
+  bruto: Obj;
+};
+export type StatusWebhook = { id: string; status: string; bruto: Obj };
+export type LeituraWebhook = {
+  mensagens: MsgWebhook[];
+  status: StatusWebhook[];
+  /** Pedaços que não reconheci: vão inteiros para a tabela com tipo "desconhecido". */
+  desconhecidos: Array<{ motivo: string; bruto: Obj }>;
+};
+
+/** Acha o objeto que tem `entry[]` (Meta) dentro do envelope da Telnyx, onde quer que esteja. */
+function acharMeta(ev: Obj): Obj | null {
+  const candidatos = [ev?.data?.payload, ev?.data?.payload?.body, ev?.data, ev?.payload, ev];
+  for (const c of candidatos) if (c && typeof c === "object" && Array.isArray(c.entry)) return c;
+  return null;
+}
+
+/** Texto legível de qualquer tipo de mensagem da Meta (texto, legenda, botão, lista, reação...). */
+export function textoMeta(m: Obj): { tipo: string; texto: string | null } {
+  const tipo = String(m?.type ?? "desconhecido");
+  const p = (m?.[tipo] ?? {}) as Obj;
+  const t =
+    tipo === "text" ? p.body
+    : tipo === "button" ? p.text
+    : tipo === "interactive" ? (p.button_reply?.title ?? p.list_reply?.title)
+    : tipo === "reaction" ? p.emoji
+    : tipo === "location" ? [p.name, p.address, p.latitude && `${p.latitude},${p.longitude}`].filter(Boolean).join(" · ")
+    : (p.caption ?? p.filename ?? null);
+  return { tipo, texto: t ? String(t).slice(0, 8000) : null };
+}
+
+function quandoMeta(ts: unknown): string {
+  const n = Number(ts);
+  return Number.isFinite(n) && n > 0 ? new Date(n * 1000).toISOString() : new Date().toISOString();
+}
+
+/**
+ * Lê o evento "whatsapp.messages" da Telnyx (corpo no formato da Meta):
+ *   entry[].changes[] com field "messages"           → value.messages[] (entrada) e value.statuses[] (status do que enviamos)
+ *                      field "smb_message_echoes"     → value.message_echoes[] (Helder respondeu pelo app = eco_celular)
+ * Tudo o que não se encaixar volta em `desconhecidos`. Retorna null se não houver `entry[]`.
+ */
+export function lerWebhookMeta(ev: Obj): LeituraWebhook | null {
+  const meta = acharMeta(ev);
+  if (!meta) return null;
+  const out: LeituraWebhook = { mensagens: [], status: [], desconhecidos: [] };
+
+  for (const entry of meta.entry as Obj[]) {
+    const changes = Array.isArray(entry?.changes) ? (entry.changes as Obj[]) : [];
+    if (!changes.length) out.desconhecidos.push({ motivo: "entry sem changes", bruto: entry });
+    for (const ch of changes) {
+      const v = (ch?.value ?? {}) as Obj;
+      const nomes = new Map<string, string>();
+      for (const c of (v.contacts ?? []) as Obj[]) if (c?.wa_id && c?.profile?.name) nomes.set(String(c.wa_id), String(c.profile.name));
+      let usado = false;
+
+      for (const m of (v.messages ?? []) as Obj[]) {
+        usado = true;
+        const numero = normalizarNumero(m?.from);
+        if (!numero || !m?.id) { out.desconhecidos.push({ motivo: "mensagem sem from/id", bruto: m }); continue; }
+        const { tipo, texto } = textoMeta(m);
+        out.mensagens.push({ direcao: "entrada", id: String(m.id), numero, nome_perfil: nomes.get(String(m.from)) ?? null, tipo, texto, enviado_em: quandoMeta(m.timestamp), bruto: m });
+      }
+      for (const m of (v.message_echoes ?? []) as Obj[]) {
+        usado = true;
+        const numero = normalizarNumero(m?.to);
+        if (!numero || !m?.id) { out.desconhecidos.push({ motivo: "eco sem to/id", bruto: m }); continue; }
+        const { tipo, texto } = textoMeta(m);
+        out.mensagens.push({ direcao: "eco_celular", id: String(m.id), numero, nome_perfil: null, tipo, texto, enviado_em: quandoMeta(m.timestamp), bruto: m });
+      }
+      for (const s of (v.statuses ?? []) as Obj[]) {
+        usado = true;
+        if (!s?.id || !s?.status) { out.desconhecidos.push({ motivo: "status sem id", bruto: s }); continue; }
+        const st = String(s.status);
+        const nome = st === "read" ? "lido" : st === "delivered" ? "entregue" : st === "sent" ? "enviado"
+          : st === "failed" ? `falhou${s.errors?.[0]?.code ? " " + s.errors[0].code : ""}` : st;
+        out.status.push({ id: String(s.id), status: nome, bruto: s });
+      }
+      if (!usado) out.desconhecidos.push({ motivo: `change field "${ch?.field ?? "?"}" sem messages/statuses/message_echoes`, bruto: ch });
+    }
+  }
+  return out;
+}

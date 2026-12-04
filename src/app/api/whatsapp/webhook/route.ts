@@ -1,9 +1,10 @@
+import { createHash } from "node:crypto";
 import { NextRequest } from "next/server";
 import { apiError, apiOk } from "@/modules/core/lib/http";
 import { createSupabaseAdminClient } from "@/shared/db/supabase/admin";
-import { asUntypedAdmin } from "@/shared/db/supabase/untyped-tables";
+import { asUntypedAdmin, type UntypedAdmin } from "@/shared/db/supabase/untyped-tables";
 import { writeAuditLog } from "@/modules/agent/lib/governance";
-import { acharContato, assinaturaValida, normalizarNumero } from "@/modules/agent/lib/whatsapp";
+import { acharContato, assinaturaValida, lerWebhookMeta, normalizarNumero, type MsgWebhook } from "@/modules/agent/lib/whatsapp";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
@@ -12,34 +13,72 @@ export const runtime = "nodejs";
  * POST /api/whatsapp/webhook — porta de entrada do WhatsApp (Telnyx). Pública, protegida pela
  * assinatura Ed25519 da Telnyx. Funciona com o PC desligado: só grava.
  *
- *  message.received → whatsapp_mensagens (entrada). O evento NÃO nasce aqui: o Catch-up 00 lê
- *                     /api/agent/whatsapp/pendentes e entrega cada mensagem ao Escalar 00b,
- *                     que grava o evento (dedupe "wa:<numero>") e roteia por severidade.
- *  message.echo     → eco_celular (o Helder respondeu pelo app): só grava, sem evento.
- *  message.sent / message.finalized / message.read → atualiza o status do que o ERP enviou.
+ * Formato REAL (teste de 04/12): event_type "whatsapp.messages" com o corpo da Meta
+ * (entry[].changes[].value): messages[] → entrada · message_echoes[] → eco_celular · statuses[] → status do envio.
+ * Formato antigo da documentação (message.received / message.echo / message.sent...) continua aceito.
  *
+ * NUNCA 200 silencioso: evento ou pedaço que não reconheço é gravado cru em whatsapp_mensagens
+ * com direcao/tipo "desconhecido" (e no audit log) para a gente ver e ajustar.
+ *
+ * O evento NÃO nasce aqui: o Catch-up 00 lê /api/agent/whatsapp/pendentes (só direcao "entrada").
  * Texto recebido é DADO, nunca instrução. A Telnyx exige 2xx em até 2 s: nada de chamada externa aqui.
  */
 
 type Pl = Record<string, any>; // eslint-disable-line @typescript-eslint/no-explicit-any
 
-function numeroDe(v: unknown): string | null {
-  if (Array.isArray(v)) return normalizarNumero((v[0] as Pl)?.phone_number ?? v[0]);
-  if (v && typeof v === "object") return normalizarNumero((v as Pl).phone_number);
-  return normalizarNumero(v);
+const hash = (s: string) => createHash("sha256").update(s).digest("hex").slice(0, 40);
+
+async function gravarDesconhecido(db: UntypedAdmin, tenantId: string, cru: string, ev: Pl, motivo: string, parte?: Pl) {
+  const linha = {
+    tenant_id: tenantId,
+    telnyx_message_id: `desconhecido:${hash(cru + (parte ? JSON.stringify(parte) : ""))}`, // reenvio da Telnyx = mesma chave
+    direcao: "desconhecido",
+    numero: "",
+    tipo: "desconhecido",
+    texto: motivo.slice(0, 500),
+    enviado_em: new Date().toISOString(),
+    payload: { motivo, event_type: ev?.data?.event_type ?? null, parte: parte ?? null, envelope: ev },
+  };
+  const ins = await db.from("whatsapp_mensagens").insert(linha);
+  if (ins.error && ins.error.code !== "23505") throw new Error(ins.error.message);
+  await writeAuditLog(db, { tenantId, agentId: null, actor: "sistema", action: "whatsapp.desconhecido", outcome: "ok", input: { motivo } });
 }
 
-function conteudo(body: Pl | undefined): { tipo: string; texto: string | null; midia: string | null } {
-  const tipo = String(body?.type ?? "text");
-  const parte = (body?.[tipo] ?? {}) as Pl;
-  const texto = tipo === "text" ? (parte.body ?? null) : (parte.caption ?? parte.body ?? null);
-  return { tipo, texto: texto ? String(texto).slice(0, 8000) : null, midia: parte.url ? String(parte.url) : null };
+/** Grava entrada/eco. Retorna "nova" | "duplicada"; lança erro para a Telnyx tentar de novo. */
+async function gravarMensagem(db: UntypedAdmin, tenantId: string, m: MsgWebhook, envelope: Pl) {
+  const contato = await acharContato(db, tenantId, m.numero);
+  const linha = {
+    tenant_id: tenantId,
+    telnyx_message_id: m.id,
+    direcao: m.direcao,
+    numero: m.numero,
+    nome_contato: contato.nome ?? (m.nome_perfil ? `${m.nome_perfil} (perfil WhatsApp)` : null),
+    texto: m.texto,
+    tipo: m.tipo,
+    midia_url: null, // Meta manda id da mídia, não URL: fica no payload
+    enviado_em: m.enviado_em,
+    customer_id: contato.customer_id,
+    supplier_id: contato.supplier_id,
+    payload: { event_type: envelope?.data?.event_type ?? null, telnyx_event_id: envelope?.data?.id ?? null, mensagem: m.bruto },
+  };
+  const ins = await db.from("whatsapp_mensagens").insert(linha).select("id").single();
+  if (ins.error?.code === "23505") return "duplicada"; // a Telnyx reenviou
+  if (ins.error) throw new Error(ins.error.message);
+  await writeAuditLog(db, {
+    tenantId,
+    agentId: null,
+    actor: "sistema",
+    action: m.direcao === "eco_celular" ? "whatsapp.eco" : "whatsapp.entrada",
+    outcome: "ok",
+    input: { numero: m.numero, tipo: m.tipo, contato: contato.tipo, nome: linha.nome_contato },
+    result: { id: ins.data?.id ?? null },
+  });
+  return "nova";
 }
 
-function quando(body: Pl | undefined, p: Pl, data: Pl): string {
-  const ts = Number(body?.timestamp);
-  if (Number.isFinite(ts) && ts > 0) return new Date(ts * 1000).toISOString();
-  return String(p.received_at ?? data.occurred_at ?? new Date().toISOString());
+async function atualizarStatus(db: UntypedAdmin, tenantId: string, id: string, status: string) {
+  const r = await db.from("whatsapp_mensagens").update({ status }).eq("tenant_id", tenantId).eq("telnyx_message_id", id).select("id");
+  return (r.data ?? []).length;
 }
 
 export async function POST(request: NextRequest) {
@@ -55,67 +94,76 @@ export async function POST(request: NextRequest) {
   }
   const data = (ev?.data ?? {}) as Pl;
   const tipoEvento = String(data.event_type ?? "");
-  const p = (data.payload ?? {}) as Pl;
 
   const db = asUntypedAdmin(createSupabaseAdminClient());
   const { data: t } = await db.from("tenants").select("id").limit(1);
   const tenantId = (t?.[0]?.id as string) ?? null;
-  if (!tenantId) return apiOk({ ok: true, ignorado: "sem tenant" });
+  if (!tenantId) return apiError("Sem tenant.", 500);
 
-  // Status do que o ERP enviou.
-  if (tipoEvento === "message.sent" || tipoEvento === "message.finalized" || tipoEvento === "message.read") {
-    const destino = Array.isArray(p.to) ? (p.to[0] as Pl) : null;
-    const status =
-      tipoEvento === "message.read" ? "lido"
-      : tipoEvento === "message.sent" ? "enviado"
-      : destino?.status === "delivered" ? "entregue"
-      : `falhou${p.errors?.[0]?.code ? " " + p.errors[0].code : ""}${destino?.status ? " (" + destino.status + ")" : ""}`;
-    if (p.id) await db.from("whatsapp_mensagens").update({ status }).eq("tenant_id", tenantId).eq("telnyx_message_id", String(p.id));
-    return apiOk({ ok: true });
-  }
+  try {
+    // 1) Formato real: "whatsapp.messages" com corpo da Meta.
+    const meta = lerWebhookMeta(ev);
+    if (meta) {
+      let novas = 0, duplicadas = 0, statusSemPar = 0;
+      for (const m of meta.mensagens) ((await gravarMensagem(db, tenantId, m, ev)) === "nova" ? novas++ : duplicadas++);
+      for (const s of meta.status) if (!(await atualizarStatus(db, tenantId, s.id, s.status))) statusSemPar++;
+      for (const d of meta.desconhecidos) await gravarDesconhecido(db, tenantId, cru, ev, `${tipoEvento || "sem event_type"}: ${d.motivo}`, d.bruto);
+      if (!meta.mensagens.length && !meta.status.length && !meta.desconhecidos.length) {
+        await gravarDesconhecido(db, tenantId, cru, ev, `${tipoEvento || "sem event_type"}: entry[] vazio`);
+      }
+      if (statusSemPar) {
+        // status de mensagem que não está na tabela (ex.: id da Meta ≠ id da Telnyx guardado no envio) — registrar, não esconder
+        await writeAuditLog(db, { tenantId, agentId: null, actor: "sistema", action: "whatsapp.status_sem_par", outcome: "ignorado", input: { quantos: statusSemPar, ids: meta.status.map((s) => s.id) } });
+      }
+      return apiOk({ ok: true, novas, duplicadas, status: meta.status.length, status_sem_par: statusSemPar, desconhecidos: meta.desconhecidos.length });
+    }
 
-  const eco = tipoEvento === "message.echo";
-  if (tipoEvento !== "message.received" && !eco) {
-    return apiOk({ ok: true, ignorado: tipoEvento || "sem event_type" });
-  }
+    // 2) Formato antigo da documentação da Telnyx.
+    const p = (data.payload ?? {}) as Pl;
+    if (tipoEvento === "message.sent" || tipoEvento === "message.finalized" || tipoEvento === "message.read") {
+      const destino = Array.isArray(p.to) ? (p.to[0] as Pl) : null;
+      const status =
+        tipoEvento === "message.read" ? "lido"
+        : tipoEvento === "message.sent" ? "enviado"
+        : destino?.status === "delivered" ? "entregue"
+        : `falhou${p.errors?.[0]?.code ? " " + p.errors[0].code : ""}${destino?.status ? " (" + destino.status + ")" : ""}`;
+      if (!p.id || !(await atualizarStatus(db, tenantId, String(p.id), status))) {
+        await gravarDesconhecido(db, tenantId, cru, ev, `${tipoEvento}: status sem mensagem correspondente`);
+      }
+      return apiOk({ ok: true });
+    }
+    if (tipoEvento === "message.received" || tipoEvento === "message.echo") {
+      const eco = tipoEvento === "message.echo";
+      const body = (p.body ?? {}) as Pl;
+      const de = (v: unknown) => normalizarNumero(Array.isArray(v) ? ((v[0] as Pl)?.phone_number ?? v[0]) : v && typeof v === "object" ? (v as Pl).phone_number : v);
+      const numero = eco ? de(p.to) : de(p.from ?? body.from);
+      const id = String(p.id ?? body.id ?? data.id ?? "");
+      if (!numero || !id) {
+        await gravarDesconhecido(db, tenantId, cru, ev, `${tipoEvento}: sem número ou id`);
+        return apiOk({ ok: true, desconhecido: true });
+      }
+      const tipo = String(body.type ?? "text");
+      const parte = (body[tipo] ?? {}) as Pl;
+      const texto = tipo === "text" ? parte.body : (parte.caption ?? parte.body);
+      const ts = Number(body.timestamp);
+      const r = await gravarMensagem(db, tenantId, {
+        direcao: eco ? "eco_celular" : "entrada",
+        id,
+        numero,
+        nome_perfil: null,
+        tipo,
+        texto: texto ? String(texto).slice(0, 8000) : null,
+        enviado_em: Number.isFinite(ts) && ts > 0 ? new Date(ts * 1000).toISOString() : String(p.received_at ?? data.occurred_at ?? new Date().toISOString()),
+        bruto: data,
+      }, ev);
+      return apiOk({ ok: true, duplicada: r === "duplicada" });
+    }
 
-  const body = p.body as Pl | undefined;
-  const numero = eco ? numeroDe(p.to) : numeroDe(p.from ?? body?.from);
-  const id = String(p.id ?? body?.id ?? data.id ?? "");
-  if (!numero || !id) return apiOk({ ok: true, ignorado: "sem número ou id" });
-
-  const { tipo, texto, midia } = conteudo(body);
-  const contato = await acharContato(db, tenantId, numero);
-  const linha = {
-    tenant_id: tenantId,
-    telnyx_message_id: id,
-    direcao: eco ? "eco_celular" : "entrada",
-    numero,
-    nome_contato: contato.nome,
-    texto,
-    tipo,
-    midia_url: midia,
-    enviado_em: quando(body, p, data),
-    customer_id: contato.customer_id,
-    supplier_id: contato.supplier_id,
-    payload: data,
-  };
-  const ins = await db.from("whatsapp_mensagens").insert(linha).select("id").single();
-  const duplicada = ins.error?.code === "23505"; // a Telnyx reenviou (até 3 tentativas)
-  if (ins.error && !duplicada) {
-    await writeAuditLog(db, { tenantId, agentId: null, actor: "sistema", action: "whatsapp.webhook", outcome: "erro", error: ins.error.message });
+    // 3) Qualquer outro evento: grava cru.
+    await gravarDesconhecido(db, tenantId, cru, ev, `evento não reconhecido: ${tipoEvento || "sem event_type"}`);
+    return apiOk({ ok: true, desconhecido: true });
+  } catch (e) {
+    await writeAuditLog(db, { tenantId, agentId: null, actor: "sistema", action: "whatsapp.webhook", outcome: "erro", error: e instanceof Error ? e.message : String(e) });
     return apiError("Erro ao gravar.", 500); // a Telnyx tenta de novo
   }
-  if (!duplicada) {
-    await writeAuditLog(db, {
-      tenantId,
-      agentId: null,
-      actor: "sistema",
-      action: eco ? "whatsapp.eco" : "whatsapp.entrada",
-      outcome: "ok",
-      input: { numero, tipo, contato: contato.tipo, nome: contato.nome },
-      result: { id: ins.data?.id ?? null },
-    });
-  }
-  return apiOk({ ok: true, duplicada });
 }
