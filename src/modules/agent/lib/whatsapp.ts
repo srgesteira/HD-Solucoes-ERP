@@ -219,7 +219,8 @@ type Obj = Record<string, any>; // eslint-disable-line @typescript-eslint/no-exp
 /** Mensagem (entrada ou eco) já no formato da tabela, sem tenant/contato. */
 export type MsgWebhook = {
   direcao: "entrada" | "eco_celular";
-  id: string; // wamid
+  id: string; // id da Telnyx (ou wamid, se só vier ele)
+  wamid: string | null; // id da Meta (foreign_id): chave contra duplicidade entre WABA e perfil
   numero: string; // sempre o CONTATO
   nome_perfil: string | null; // contacts[].profile.name (só na entrada)
   tipo: string;
@@ -268,6 +269,12 @@ export function textoMeta(m: Obj): { tipo: string; texto: string | null } {
   return { tipo, texto: t ? String(t).slice(0, 8000) : null };
 }
 
+/** wamid da mensagem: foreign_id (Telnyx) ou o próprio id quando já é um wamid. */
+export function wamidDe(m: Obj): string | null {
+  const f = m?.foreign_id ?? m?.body?.foreign_id ?? (String(m?.id ?? "").startsWith("wamid.") ? m.id : null);
+  return f ? String(f) : null;
+}
+
 function quandoMeta(ts: unknown): string {
   const n = Number(ts);
   return Number.isFinite(n) && n > 0 ? new Date(n * 1000).toISOString() : new Date().toISOString();
@@ -298,14 +305,14 @@ export function lerWebhookMeta(ev: Obj): LeituraWebhook | null {
         const numero = normalizarNumero(m?.from);
         if (!numero || !m?.id) { out.desconhecidos.push({ motivo: "mensagem sem from/id", bruto: m }); continue; }
         const { tipo, texto } = textoMeta(m);
-        out.mensagens.push({ direcao: "entrada", id: String(m.id), numero, nome_perfil: nomes.get(numero) ?? null, tipo, texto, enviado_em: quandoMeta(m.timestamp), bruto: m });
+        out.mensagens.push({ direcao: "entrada", id: String(m.id), wamid: wamidDe(m), numero, nome_perfil: nomes.get(numero) ?? null, tipo, texto, enviado_em: quandoMeta(m.timestamp), bruto: m });
       }
       for (const m of (v.message_echoes ?? []) as Obj[]) {
         usado = true;
         const numero = normalizarNumero(m?.to);
         if (!numero || !m?.id) { out.desconhecidos.push({ motivo: "eco sem to/id", bruto: m }); continue; }
         const { tipo, texto } = textoMeta(m);
-        out.mensagens.push({ direcao: "eco_celular", id: String(m.id), numero, nome_perfil: null, tipo, texto, enviado_em: quandoMeta(m.timestamp), bruto: m });
+        out.mensagens.push({ direcao: "eco_celular", id: String(m.id), wamid: wamidDe(m), numero, nome_perfil: null, tipo, texto, enviado_em: quandoMeta(m.timestamp), bruto: m });
       }
       for (const s of (v.statuses ?? []) as Obj[]) {
         usado = true;

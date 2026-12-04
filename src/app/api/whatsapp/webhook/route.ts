@@ -4,7 +4,7 @@ import { apiError, apiOk } from "@/modules/core/lib/http";
 import { createSupabaseAdminClient } from "@/shared/db/supabase/admin";
 import { asUntypedAdmin, type UntypedAdmin } from "@/shared/db/supabase/untyped-tables";
 import { writeAuditLog } from "@/modules/agent/lib/governance";
-import { acharContato, assinaturaValida, lerWebhookMeta, normalizarNumero, type MsgWebhook } from "@/modules/agent/lib/whatsapp";
+import { acharContato, assinaturaValida, lerWebhookMeta, normalizarNumero, wamidDe, type MsgWebhook } from "@/modules/agent/lib/whatsapp";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
@@ -50,6 +50,7 @@ async function gravarMensagem(db: UntypedAdmin, tenantId: string, m: MsgWebhook,
   const linha = {
     tenant_id: tenantId,
     telnyx_message_id: m.id,
+    wamid: m.wamid,
     direcao: m.direcao,
     numero: m.numero,
     nome_contato: contato.nome ?? (m.nome_perfil ? `${m.nome_perfil} (perfil WhatsApp)` : null),
@@ -62,7 +63,25 @@ async function gravarMensagem(db: UntypedAdmin, tenantId: string, m: MsgWebhook,
     payload: { event_type: envelope?.data?.event_type ?? null, telnyx_event_id: envelope?.data?.id ?? null, mensagem: m.bruto },
   };
   const ins = await db.from("whatsapp_mensagens").insert(linha).select("id").single();
-  if (ins.error?.code === "23505") return "duplicada"; // a Telnyx reenviou
+  if (ins.error?.code === "23505") {
+    // Mesma mensagem de novo: reenvio da Telnyx ou o outro caminho (WABA x perfil). Registrar, não esconder.
+    let q = db.from("whatsapp_mensagens").select("id, telnyx_message_id, wamid, payload").eq("tenant_id", tenantId);
+    q = m.wamid ? q.or(`telnyx_message_id.eq."${m.id}",wamid.eq."${m.wamid}"`) : q.eq("telnyx_message_id", m.id);
+    const { data: ja } = await q.limit(1);
+    const orig = (ja?.[0] ?? null) as Pl | null;
+    await writeAuditLog(db, {
+      tenantId,
+      agentId: null,
+      actor: "sistema",
+      action: "whatsapp.duplicada",
+      outcome: "ignorado",
+      input: { event_type: envelope?.data?.event_type ?? null, telnyx_event_id: envelope?.data?.id ?? null, telnyx_message_id: m.id, wamid: m.wamid, direcao: m.direcao },
+      result: orig
+        ? { gravada_id: orig.id, gravada_telnyx_message_id: orig.telnyx_message_id, gravada_event_type: orig.payload?.event_type ?? null, mesmo_id_telnyx: orig.telnyx_message_id === m.id }
+        : null,
+    });
+    return "duplicada";
+  }
   if (ins.error) throw new Error(ins.error.message);
   await writeAuditLog(db, {
     tenantId,
@@ -149,6 +168,7 @@ export async function POST(request: NextRequest) {
       const r = await gravarMensagem(db, tenantId, {
         direcao: eco ? "eco_celular" : "entrada",
         id,
+        wamid: wamidDe(body),
         numero,
         nome_perfil: null,
         tipo,
