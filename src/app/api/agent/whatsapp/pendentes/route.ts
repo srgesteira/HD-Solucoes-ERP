@@ -13,6 +13,7 @@ export const runtime = "nodejs";
  * O Escalar grava o evento por POST /api/eventos; a rota de eventos liga as mensagens ao evento
  * (whatsapp_mensagens.evento_id), e elas deixam de aparecer aqui.
  * Dedupe por número: enquanto houver evento aberto daquele contato, mensagens novas entram nele.
+ * Só entram mensagens com triagem "caso" (cadastro, ou desconhecido com assunto comercial) — ver decidirTriagem.
  * Sem log por chamada (o Catch-up consulta a cada 2 min; o log ficaria só com consultas vazias).
  */
 
@@ -37,14 +38,19 @@ export async function GET(request: NextRequest) {
     .eq("tenant_id", auth.tenantId)
     .eq("direcao", "entrada")
     .is("evento_id", null)
+    .eq("triagem", "caso") // equipe, ignorado, sem_assunto e legado não viram caso
     .not("tipo", "in", "(edit,revoke,reaction)")
     .gte("enviado_em", desde)
     .order("enviado_em", { ascending: true })
     .limit(200);
   if (error) return apiError("Erro ao ler mensagens.", 500);
 
+  // Número que entrou na lista (equipe/ignorado) depois de a mensagem chegar também sai daqui.
+  const { data: lista } = await auth.db.from("whatsapp_numeros").select("numero").eq("tenant_id", auth.tenantId);
+  const fora = new Set(((lista ?? []) as Array<{ numero: string }>).map((n) => n.numero));
+
   const porNumero = new Map<string, Msg[]>();
-  for (const m of (data ?? []) as Msg[]) porNumero.set(m.numero, [...(porNumero.get(m.numero) ?? []), m]);
+  for (const m of (data ?? []) as Msg[]) if (!fora.has(m.numero)) porNumero.set(m.numero, [...(porNumero.get(m.numero) ?? []), m]);
 
   const itens = [...porNumero.entries()].slice(0, 30).map(([numero, msgs]) => {
     const m0 = msgs[0];

@@ -4,7 +4,7 @@ import { apiError, apiOk } from "@/modules/core/lib/http";
 import { createSupabaseAdminClient } from "@/shared/db/supabase/admin";
 import { asUntypedAdmin, type UntypedAdmin } from "@/shared/db/supabase/untyped-tables";
 import { writeAuditLog } from "@/modules/agent/lib/governance";
-import { acharContato, assinaturaValida, lerWebhookMeta, midiaDe, normalizarNumero, wamidDe, type MsgWebhook } from "@/modules/agent/lib/whatsapp";
+import { acharContato, assinaturaValida, categoriaDoNumero, decidirTriagem, lerWebhookMeta, midiaDe, normalizarNumero, wamidDe, type MsgWebhook } from "@/modules/agent/lib/whatsapp";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
@@ -46,14 +46,17 @@ async function gravarDesconhecido(db: UntypedAdmin, tenantId: string, cru: strin
 
 /** Grava entrada/eco. Retorna "nova" | "duplicada"; lança erro para a Telnyx tentar de novo. */
 async function gravarMensagem(db: UntypedAdmin, tenantId: string, m: MsgWebhook, envelope: Pl) {
-  const contato = await acharContato(db, tenantId, m.numero);
+  const [contato, especial] = await Promise.all([acharContato(db, tenantId, m.numero), categoriaDoNumero(db, tenantId, m.numero)]);
+  // Triagem só na ENTRADA (eco é sempre contexto). Lista do Helder (equipe/ignorado) manda sobre o cadastro.
+  const triagem = m.direcao === "entrada" ? decidirTriagem(especial?.categoria ?? null, contato, m.texto) : null;
   const linha = {
     tenant_id: tenantId,
     telnyx_message_id: m.id,
     wamid: m.wamid,
     direcao: m.direcao,
     numero: m.numero,
-    nome_contato: contato.nome ?? (m.nome_perfil ? `${m.nome_perfil} (perfil WhatsApp)` : null),
+    nome_contato: especial?.nome ?? contato.nome ?? (m.nome_perfil ? `${m.nome_perfil} (perfil WhatsApp)` : null),
+    triagem,
     texto: m.texto,
     tipo: m.tipo,
     midia_url: m.midia,
@@ -89,14 +92,16 @@ async function gravarMensagem(db: UntypedAdmin, tenantId: string, m: MsgWebhook,
     actor: "sistema",
     action: m.direcao === "eco_celular" ? "whatsapp.eco" : "whatsapp.entrada",
     outcome: "ok",
-    input: { numero: m.numero, tipo: m.tipo, contato: contato.tipo, nome: linha.nome_contato },
+    // Número ignorado (família/pessoal): no log só o número, sem nome.
+    input: triagem === "ignorado" ? { numero: m.numero, triagem } : { numero: m.numero, tipo: m.tipo, contato: contato.tipo, nome: linha.nome_contato, triagem },
     result: { id: ins.data?.id ?? null },
   });
   return "nova";
 }
 
 async function atualizarStatus(db: UntypedAdmin, tenantId: string, id: string, status: string) {
-  const r = await db.from("whatsapp_mensagens").update({ status }).eq("tenant_id", tenantId).eq("telnyx_message_id", id).select("id");
+  // Casa pelo id da Telnyx OU pelo wamid (status da Meta vem com o wamid).
+  const r = await db.from("whatsapp_mensagens").update({ status }).eq("tenant_id", tenantId).or(`telnyx_message_id.eq."${id}",wamid.eq."${id}"`).select("id");
   return (r.data ?? []).length;
 }
 

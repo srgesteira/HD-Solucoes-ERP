@@ -334,3 +334,32 @@ export function lerWebhookMeta(ev: Obj): LeituraWebhook | null {
   }
   return out;
 }
+
+/* ------------------------------------------------------------------ */
+/* Triagem por número (Helder, 04/12)                                  */
+/* ------------------------------------------------------------------ */
+
+/** Assunto comercial de número desconhecido (pode ser lead). Lista do Helder, 04/12. */
+export const COMERCIAL = /(or[cç]amento|cota[cç](?:[aã]o|[oõ]es)|pre[cç]o|produto|filtro|equipamento|empresa|pedido)/i;
+
+export type CategoriaNumero = "equipe" | "ignorado";
+export type TriagemMsg = "caso" | "equipe" | "ignorado" | "sem_assunto";
+
+/** Categoria especial do número (whatsapp_numeros), se houver. */
+export async function categoriaDoNumero(db: UntypedAdmin, tenantId: string, numero: string): Promise<{ categoria: CategoriaNumero; nome: string | null } | null> {
+  const { data } = await db.from("whatsapp_numeros").select("categoria, nome").eq("tenant_id", tenantId).eq("numero", numero).maybeSingle();
+  const r = data as { categoria: CategoriaNumero; nome: string | null } | null;
+  return r ? { categoria: r.categoria, nome: r.nome } : null;
+}
+
+/**
+ * Decide o destino de uma mensagem de ENTRADA:
+ *   ignorado > equipe > cadastro (cliente/fornecedor) = caso > desconhecido comercial = caso > sem_assunto.
+ * Ignorado e equipe vêm antes do cadastro: a lista do Helder manda.
+ */
+export function decidirTriagem(categoria: CategoriaNumero | null, contato: Contato, texto: string | null): TriagemMsg {
+  if (categoria === "ignorado") return "ignorado";
+  if (categoria === "equipe") return "equipe";
+  if (contato.tipo) return "caso";
+  return COMERCIAL.test(texto ?? "") ? "caso" : "sem_assunto";
+}
