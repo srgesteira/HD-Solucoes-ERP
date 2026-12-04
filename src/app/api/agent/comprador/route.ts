@@ -156,6 +156,39 @@ async function getHandler(request: NextRequest) {
     const so = await acharPv(admin, tenant, pvParam);
     if (typeof so === "string") return apiError(so, 404);
     const reqs = await calculateMaterialRequirements(admin, tenant, so.id);
+    // ?bruto=1 (04/12/2026): necessidade BRUTA de todas as linhas do MRP (estoque ainda não é confiável).
+    if (request.nextUrl.searchParams.get("bruto") === "1") {
+      const ids = [...new Set(reqs.map((r) => r.product_id))];
+      const { data: ps } = ids.length
+        ? await db
+            .from("products")
+            .select("id, technical_code, name, has_composition, gera_requisicao, purchase_lead_time_days, preferred_supplier:suppliers!products_preferred_supplier_id_fkey(name)")
+            .in("id", ids)
+        : { data: [] };
+      const mp = new Map(((ps ?? []) as Array<Record<string, unknown>>).map((p) => [String(p.id), p]));
+      return apiOk({
+        pv: so.order_number,
+        cliente: so.client_name,
+        entrega: so.expected_delivery,
+        status: so.status,
+        mrp_rodado: !!so.mrp_processed,
+        linhas: reqs.map((r) => {
+          const p = mp.get(r.product_id) ?? {};
+          const cod = String(p.technical_code ?? "");
+          return {
+            codigo: cod,
+            descricao: r.description,
+            necessario: r.needed,
+            unidade: r.unit,
+            estoque_erp: r.quantity_on_hand,
+            falta_liquida: r.shortage,
+            tipo: p.has_composition || /^HD[12]-/.test(cod) ? "producao_interna" : p.gera_requisicao === false ? "nao_gera_requisicao" : "compra",
+            fornecedor_preferido: (p.preferred_supplier as { name?: string } | null)?.name ?? null,
+            lead_time_dias: p.purchase_lead_time_days ?? null,
+          };
+        }),
+      });
+    }
     const faltas = reqs.filter((r) => r.shortage > 0.0001);
     const prodIds = [...new Set(faltas.map((f) => f.product_id))];
     const { data: prods } = prodIds.length
