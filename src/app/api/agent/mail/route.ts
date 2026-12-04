@@ -4,6 +4,8 @@ import { apiError } from "@/modules/core/lib/http";
 import { getCurrentTenantId, isCurrentUserTenantAdmin } from "@/modules/core/lib/tenant";
 import { loadTenantMailConfig } from "@/shared/utils/email/load-tenant-mail-config";
 import { listMessages, readMessage, searchMessages, sendMessage } from "@/modules/agent/lib/zoho-mailbox";
+import { formatarAnexos, guardarAnexos } from "@/modules/agent/lib/email-anexos";
+import { asUntypedAdmin } from "@/shared/db/supabase/untyped-tables";
 
 import { authenticateAgent, comLogDoRobo, travaEfeitoExternoDoRobo } from "@/modules/agent/lib/governance";
 
@@ -18,6 +20,7 @@ export const maxDuration = 60;
  * GET  ?op=list&folder=inbox|sent&days=2&limit=30
  * GET  ?op=search&q=texto&limit=10
  * GET  ?op=read&folder=inbox&uid=123[&full=1]
+ * GET  ?op=anexos&folder=inbox&uid=123[&evento=87]  → baixa os anexos, guarda (Storage + email_anexos) e devolve o texto (PDF/CSV/TXT)
  * POST { to:[], cc?:[], subject?, text, reply?:{folder,uid} }  → envia e guarda em Enviados
  * Só administradores (sessão) ou Bearer AGENT_API_KEY.
  */
@@ -61,6 +64,15 @@ async function getHandler(request: NextRequest) {
       const uid = Number(sp.get("uid"));
       if (!uid) return text("Informe uid.", 400);
       return text(await readMessage(cfg, sp.get("folder") ?? "inbox", uid, sp.get("full") === "1"));
+    }
+    if (op === "anexos") {
+      const uid = Number(sp.get("uid"));
+      if (!uid) return text("Informe uid.", 400);
+      const pasta = sp.get("folder") ?? "inbox";
+      const evento = Number(sp.get("evento")) || null;
+      const r = await guardarAnexos(asUntypedAdmin(createSupabaseAdminClient()), cfg, t, pasta, uid, evento);
+      if (!r) return text("Mensagem não encontrada.", 404);
+      return text(formatarAnexos(pasta, uid, r));
     }
     return text("op inválida", 400);
   } catch (e) {
