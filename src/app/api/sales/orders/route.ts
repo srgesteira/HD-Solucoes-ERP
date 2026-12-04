@@ -35,6 +35,7 @@ import {
 import { asUntypedAdmin } from "@/shared/db/supabase/untyped-tables";
 import { assertLineTaxesUnchangedOutsideFaturamento } from "@/shared/auth/field-permissions";
 import { todayIsoSaoPaulo } from "@/shared/utils/date";
+import { confirmarPedidoEfetivado } from "@/modules/vendas/lib/sales/confirm-sales-order";
 
 export const dynamic = "force-dynamic";
 
@@ -478,6 +479,15 @@ export async function POST(request: NextRequest) {
     );
   }
 
+  // Norma (04/12/2026): PV efetivado nasce confirmado e com MRP rodado, salvo status explícito no body.
+  if (b.status === undefined && st === "pending") {
+    try {
+      await confirmarPedidoEfetivado(admin, tenantId, row.id, user.id);
+    } catch (e) {
+      console.warn("[sales-order] confirmação automática falhou:", e instanceof Error ? e.message : e);
+    }
+  }
+
   const { data: detail, error: dErr } = await admin
     .from("sales_orders")
     .select(
@@ -501,3 +511,6 @@ export async function POST(request: NextRequest) {
 
   return apiOk({ data: detail }, 201);
 }
+
+// MRP automático na confirmação (Norma 04/12/2026) pode levar mais que o padrão.
+export const maxDuration = 120;

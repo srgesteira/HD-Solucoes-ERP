@@ -10,6 +10,11 @@ import { issueRequisitionsAsPurchaseOrder } from "@/modules/compras/lib/purchasi
 import { comLogDoRobo, travaEfeitoExternoDoRobo } from "@/modules/agent/lib/governance";
 import { exigirAprovacao } from "@/modules/agent/lib/approvals";
 import { contextoFornecedorItem, limiteValidade } from "@/modules/agent/lib/learning";
+import { confirmarPedidoEfetivado } from "@/modules/vendas/lib/sales/confirm-sales-order";
+import { setSalesOrderInvoiceDocumentType } from "@/modules/faturamento/lib/invoice-document-type";
+import { isInvoiceDocumentType, type InvoiceDocumentType } from "@/modules/core/types/sales-order-billing.types";
+import { saveSalesOrderItemUsageType } from "@/modules/faturamento/lib/fiscal-order-review-service";
+import { isItemUsageType, type ItemUsageType } from "@/modules/fiscal/lib/item-usage-type";
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
 export const maxDuration = 120;
@@ -247,6 +252,35 @@ async function postHandler(request: NextRequest) {
   const acao = String(b.acao ?? "");
 
   try {
+    // Norma (04/12/2026): confirmar PV efetivado → efeitos da confirmação + MRP "production" (OPs + requisições).
+    // { acao:"confirmar", pv, tipo_nota?: "nfe_product"|..., utilizacao?: "consumo"|..., manter_entrega?: true }
+    if (acao === "confirmar") {
+      const so = await acharPv(admin, tenant, String(b.pv ?? ""));
+      if (typeof so === "string") return apiError(so, 404);
+      const tipo = typeof b.tipo_nota === "string" ? b.tipo_nota.trim() : "";
+      if (tipo && !isInvoiceDocumentType(tipo)) return apiError("tipo_nota inválido (nfse, nfe_product, nfe_industrialization, nfe_remessa).", 400);
+      const uso = typeof b.utilizacao === "string" ? b.utilizacao.trim() : "";
+      if (uso && !isItemUsageType(uso)) return apiError("utilizacao inválida (consumo, materia_prima, revenda).", 400);
+      const fiscal: string[] = [];
+      if (tipo) {
+        const r = await setSalesOrderInvoiceDocumentType(admin, tenant, so.id, tipo as InvoiceDocumentType);
+        fiscal.push(r.ok ? `tipo de nota = ${tipo}` : `tipo de nota: ${r.reasons.join(" ")}`);
+      }
+      if (uso) {
+        const { data: its } = await admin.from("sales_order_items").select("id").eq("sales_order_id", so.id).eq("tenant_id", tenant);
+        let ok = 0;
+        for (const it of its ?? []) {
+          const r = await saveSalesOrderItemUsageType(admin, tenant, so.id, it.id, uso as ItemUsageType);
+          if (r.ok) ok++;
+          else fiscal.push(`utilização item ${it.id.slice(0, 8)}: ${r.reasons.join(" ")}`);
+        }
+        fiscal.push(`utilização ${uso} em ${ok} item(ns)`);
+      }
+      const c = await confirmarPedidoEfetivado(admin, tenant, so.id, userId, { manterEntrega: b.manter_entrega === true });
+      if (!c.confirmado) return apiError(`${so.order_number}: ${c.motivo}`, 400);
+      return apiOk({ pv: so.order_number, confirmado: true, entrega: c.expected_delivery, fiscal, avisos: c.avisos, mrp: c.mrp });
+    }
+
     if (acao === "planejar") {
       const so = await acharPv(admin, tenant, String(b.pv ?? ""));
       if (typeof so === "string") return apiError(so, 404);

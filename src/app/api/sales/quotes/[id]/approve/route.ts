@@ -6,6 +6,7 @@ import { assertMenuModuleAccess } from "@/modules/core/lib/module-access";
 import { getCurrentTenantId, isCurrentUserTenantAdmin } from "@/modules/core/lib/tenant";
 import { convertQuoteToSalesOrder } from "@/modules/vendas/lib/sales/quote-convert";
 import { recordAuditEvent } from "@/modules/core/lib/audit/audit-log";
+import { confirmarPedidoEfetivado } from "@/modules/vendas/lib/sales/confirm-sales-order";
 
 export const dynamic = "force-dynamic";
 
@@ -152,13 +153,28 @@ export async function POST(request: NextRequest, { params }: Params) {
     },
   });
 
+  // Norma (04/12/2026): PV efetivado já nasce confirmado e com MRP rodado,
+  // salvo pedido explícito para deixar pendente (body.manter_pendente = true).
+  const confirmacao =
+    body.manter_pendente === true
+      ? null
+      : await confirmarPedidoEfetivado(admin, tenantId, result.salesOrderId, user.id).catch((e) => ({
+          confirmado: false,
+          motivo: e instanceof Error ? e.message : String(e),
+          avisos: [] as string[],
+        }));
+
   return apiOk(
     {
       data: {
         sales_order_id: result.salesOrderId,
         order_number: order?.order_number ?? result.orderNumber,
+        confirmacao,
       },
     },
     201
   );
 }
+
+// MRP automático na confirmação (Norma 04/12/2026) pode levar mais que o padrão.
+export const maxDuration = 120;

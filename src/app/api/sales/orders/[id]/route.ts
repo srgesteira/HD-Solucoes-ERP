@@ -54,6 +54,7 @@ import {
 } from "@/modules/almoxarifado/lib/inventory-reservations";
 import { parseSalesOrderDeliveryAddressBody } from "@/modules/vendas/lib/sales/sales-order-delivery-address";
 import { todayIsoSaoPaulo } from "@/shared/utils/date";
+import { rodarMrpDaConfirmacao } from "@/modules/vendas/lib/sales/confirm-sales-order";
 import { dismissRequisitionsForSalesOrder } from "@/modules/compras/lib/purchasing/requisition-auto-dismiss";
 
 export const dynamic = "force-dynamic";
@@ -761,6 +762,10 @@ export async function PUT(request: NextRequest, { params }: Params) {
         resErr instanceof Error ? resErr.message : resErr
       );
     }
+
+    // Norma (04/12/2026): ao confirmar, o MRP roda sozinho (OPs + requisições). Falha → evento ao Comprador.
+    const mrpAuto = await rodarMrpDaConfirmacao(admin, tenantId, id, user.id);
+    if (mrpAuto.erro) console.warn("[sales-order] MRP automático falhou:", mrpAuto.erro);
   }
 
   try {
@@ -988,3 +993,6 @@ export async function DELETE(_request: NextRequest, { params }: Params) {
 
   return apiOk({ success: true });
 }
+
+// MRP automático na confirmação (Norma 04/12/2026) pode levar mais que o padrão.
+export const maxDuration = 120;
