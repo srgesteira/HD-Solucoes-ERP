@@ -79,7 +79,8 @@ async function getHandler(request: NextRequest) {
           .from("sales_orders")
           .select("order_number, client_name, total, status, expected_delivery, pcp_reply_comercial_observation")
           .eq("tenant_id", tenantId)
-          .in("status", ["confirmed", "in_production", "shipped"])
+          // 05/12/2026: PV "pending" (aguardando confirmação/MRP) também é pedido aberto — antes sumia da carteira.
+          .in("status", ["pending", "confirmed", "in_production", "shipped"])
           .order("expected_delivery", { ascending: true }),
       ]);
       if (qs.error || pvs.error) throw new Error((qs.error || pvs.error)!.message);
@@ -145,7 +146,7 @@ async function getHandler(request: NextRequest) {
         const ab = pvs.data ?? [];
         L.push(`PEDIDOS ABERTOS ${ab.length} · R$ ${brl(ab.reduce((s, x) => s + Number(x.total ?? 0), 0))}`);
         for (const x of ab) {
-          const etapa = /etapa=(\w+)/.exec(String(x.pcp_reply_comercial_observation ?? ""))?.[1] ?? (x.status === "shipped" ? "expedido" : "sem plano");
+          const etapa = /etapa=(\w+)/.exec(String(x.pcp_reply_comercial_observation ?? ""))?.[1] ?? (x.status === "shipped" ? "expedido" : x.status === "pending" ? "aguardando confirmação/MRP" : "sem plano");
           const atraso = x.expected_delivery && x.expected_delivery < hoje && x.status !== "shipped" ? " ⚠ ATRASADO" : "";
           const ent = x.expected_delivery ? `${x.expected_delivery.slice(8, 10)}/${x.expected_delivery.slice(5, 7)}` : "?";
           L.push(`  ${x.order_number} ${short(x.client_name)} R$${brl(x.total)} · entrega ${ent} · ${etapa}${atraso}`);
@@ -196,7 +197,8 @@ async function getHandler(request: NextRequest) {
       .from("purchase_orders")
       .select("po_number, status, total, order_date, expected_delivery, supplier:suppliers(name)")
       .eq("tenant_id", tenantId)
-      .in("status", ["draft", "confirmed", "partial"])
+      // 05/12/2026: "sent" (enviado ao fornecedor) também é PC aberto — antes ficava fora e o resumo dizia 0.
+      .in("status", ["draft", "sent", "confirmed", "partial"])
       .order("order_date", { ascending: true }),
   ]);
 
@@ -235,6 +237,16 @@ async function getHandler(request: NextRequest) {
   section("PREVISTO A PAGAR (pedido de compra ainda não recebido)", p.filter((x) => x.is_forecast), payFmt);
 
   const o = pos.data ?? [];
+  // PC enviado/rascunho não gera parcela prevista (regra do ERP: só PC confirmado entra no caixa).
+  // Mostrar o valor para o "previsto a pagar 0" não enganar.
+  const foraDoCaixa = o.filter((x) => x.status === "sent" || x.status === "draft");
+  if (foraDoCaixa.length) {
+    lines.push(
+      `  + ${foraDoCaixa.length} PC(s) enviado(s)/rascunho ainda SEM parcela prevista (fora do caixa até confirmar) · R$ ${brl(
+        foraDoCaixa.reduce((s, x) => s + Number(x.total ?? 0), 0)
+      )}: ${foraDoCaixa.map((x) => `PC${x.po_number}`).join(", ")}`
+    );
+  }
   lines.push("", `PEDIDOS DE COMPRA ABERTOS ${o.length}`);
   for (const x of o) {
     const sup = (x.supplier as { name: string | null } | null)?.name;

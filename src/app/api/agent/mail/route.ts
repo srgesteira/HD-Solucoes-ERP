@@ -22,14 +22,22 @@ export const maxDuration = 60;
  * GET  ?op=read&folder=inbox&uid=123[&full=1]
  * GET  ?op=anexos&folder=inbox&uid=123[&evento=87]  → baixa os anexos, guarda (Storage + email_anexos) e devolve o texto (PDF/CSV/TXT)
  * POST { to:[], cc?:[], subject?, text, reply?:{folder,uid} }  → envia e guarda em Enviados
- * Só administradores (sessão) ou Bearer AGENT_API_KEY.
+ * Só administradores (sessão), Bearer AGENT_API_KEY ou token de robô (hdr_).
+ * 05/12/2026: a leitura aceita o mesmo esquema de `authenticateAgent` das outras rotas de robô
+ * (antes comparava o cabeçalho literal e o Financeiro 9h levava 403 "Apenas administradores.").
+ * Token de robô (hdr_) só lê: list, search e read. Envio com hdr_ continua só para o dono (POST).
  */
-async function resolveTenant(request: NextRequest): Promise<string | NextResponse> {
-  const key = process.env.AGENT_API_KEY;
-  const admin = createSupabaseAdminClient();
-  if (key && request.headers.get("authorization") === `Bearer ${key}`) {
-    const { data } = await admin.from("tenants").select("id").limit(1);
-    return data?.[0]?.id ?? apiError("Tenant não encontrado", 403);
+const LEITURA_ROBO = new Set(["list", "search", "read"]);
+
+async function resolveTenant(request: NextRequest, op?: string): Promise<string | NextResponse> {
+  const auth = (request.headers.get("authorization") ?? "").trim();
+  if (auth) {
+    if (/^(bearer\s+)?hdr_/i.test(auth) && op !== undefined && !LEITURA_ROBO.has(op)) {
+      return apiError("Robô com token próprio só pode listar, buscar e ler e-mails.", 403);
+    }
+    const a = await authenticateAgent(request, op ? `mail.${op}` : "mail.enviar", { skipWindow: true, skipRateLimit: true });
+    if (a.ok) return a.tenantId;
+    if (/^(bearer\s+)?hdr_/i.test(auth)) return a.response;
   }
   if (!(await isCurrentUserTenantAdmin())) return apiError("Apenas administradores.", 403);
   return (await getCurrentTenantId()) ?? apiError("Tenant não encontrado", 403);
@@ -45,10 +53,10 @@ async function config(tenantId: string) {
 }
 
 async function getHandler(request: NextRequest) {
-  const t = await resolveTenant(request);
-  if (typeof t !== "string") return t;
   const sp = request.nextUrl.searchParams;
   const op = sp.get("op") ?? "list";
+  const t = await resolveTenant(request, op);
+  if (typeof t !== "string") return t;
   const limit = Math.min(50, Math.max(1, Number(sp.get("limit") ?? 30) || 30));
   try {
     const cfg = await config(t);

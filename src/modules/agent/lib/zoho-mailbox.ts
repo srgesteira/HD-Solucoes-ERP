@@ -122,6 +122,45 @@ export async function searchMessages(cfg: OutboundMailConfig, q: string, limit: 
   });
 }
 
+export type Fio = {
+  /** último e-mail NOSSO no fio (pasta Enviados) */
+  enviado: { uid: number; data: string; to: string[]; cc: string[]; nome: string | null } | null;
+  /** último e-mail recebido no fio (Entrada) */
+  recebido: { uid: number; data: string; de: string } | null;
+};
+
+/**
+ * Acha o fio de um orçamento pelo número no assunto (ex.: "ORC-2026-0566"): último enviado e último recebido.
+ * Só leitura. Usado pelo follow-up automático para responder no mesmo fio e para não cobrar quem já respondeu.
+ */
+export async function acharFio(cfg: OutboundMailConfig, termo: string): Promise<Fio> {
+  return withImap(cfg, async (c) => {
+    const out: Fio = { enviado: null, recebido: null };
+    for (const folder of ["sent", "inbox"] as const) {
+      const path = await folderPath(c, folder);
+      const lock = await c.getMailboxLock(path, { readOnly: true });
+      try {
+        const uids = (await c.search({ subject: termo }, { uid: true })) || [];
+        const ult = uids.slice(-5);
+        if (!ult.length) continue;
+        let melhor: FetchMessageObject | null = null;
+        for await (const m of c.fetch(ult, { envelope: true, uid: true }, { uid: true })) {
+          if (!melhor || new Date(m.envelope?.date ?? 0) > new Date(melhor.envelope?.date ?? 0)) melhor = m;
+        }
+        if (!melhor) continue;
+        const e = melhor.envelope;
+        const data = new Date(e?.date ?? 0).toISOString();
+        const addrs = (a?: { address?: string }[]) => (a ?? []).map((x) => x.address ?? "").filter(Boolean);
+        if (folder === "sent") out.enviado = { uid: melhor.uid, data, to: addrs(e?.to), cc: addrs(e?.cc), nome: e?.to?.[0]?.name ?? null };
+        else out.recebido = { uid: melhor.uid, data, de: addrs(e?.from)[0] ?? "" };
+      } finally {
+        lock.release();
+      }
+    }
+    return out;
+  });
+}
+
 function stripQuoted(text: string): string {
   const cut = text.search(/\n\s*(De:|From:|-----\s*Original|Em .{5,80} escreveu:|On .{5,80} wrote:|________________)/);
   return (cut > 0 ? text.slice(0, cut) : text).replace(/\n{3,}/g, "\n\n").trim();

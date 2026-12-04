@@ -1,4 +1,5 @@
 import type { SupabaseClient } from "@supabase/supabase-js";
+import { asUntypedAdmin } from "@/shared/db/supabase/untyped-tables";
 import { nextPurchaseOrderNumber } from "@/modules/compras/lib/purchasing/purchase-order-number";
 import { findDismissedRequisitionForNeed } from "@/modules/compras/lib/purchasing/requisition-dismiss";
 import {
@@ -666,11 +667,29 @@ async function resolvePreferredSupplierId(
  * Requisição de compra (item MRP) — não exige fornecedor; o PC é emitido depois em Compras.
  * A.3: 1 draft por product_id; dismissed por linha de rastreio (mutirão compras).
  */
+/**
+ * Relógio (05/12/2026): produto com `gera_requisicao = false` (mão de obra interna e consumível
+ * de estoque não controlado — rebite, parafuso, silicone…) não vira requisição de compra no MRP.
+ * Se a coluna ainda não existir no banco, vale o comportamento antigo (gera).
+ */
+async function produtoGeraRequisicao(admin: Admin, tenantId: string, productId: string): Promise<boolean> {
+  const { data, error } = await asUntypedAdmin(admin)
+    .from("products")
+    .select("gera_requisicao")
+    .eq("id", productId)
+    .eq("tenant_id", tenantId)
+    .maybeSingle();
+  if (error || !data) return true;
+  return (data as { gera_requisicao?: boolean | null }).gera_requisicao !== false;
+}
+
+/** Devolve null quando o produto está marcado para não gerar requisição. */
 async function upsertPurchaseRequisition(
   admin: Admin,
   tenantId: string,
   args: UpsertPurchaseRequisitionArgs
-): Promise<UpsertPurchaseRequisitionResult> {
+): Promise<UpsertPurchaseRequisitionResult | null> {
+  if (!(await produtoGeraRequisicao(admin, tenantId, args.productId))) return null;
   const salesOrderItemId = args.salesOrderItemId?.trim() || null;
   const productionOrderItemId = args.productionOrderItemId?.trim() || null;
 
@@ -1106,8 +1125,12 @@ export async function processMrpForSalesOrder(
             salesOrderItemId: row.id,
             pcpDeadline: pcpDate,
           });
-          lineRes.purchase_orders.push(req);
-          lineRes.skipped_reason = "Produto sem BOM — requisição de compra.";
+          if (req) {
+            lineRes.purchase_orders.push(req);
+            lineRes.skipped_reason = "Produto sem BOM — requisição de compra.";
+          } else {
+            lineRes.skipped_reason = "Produto sem BOM — não gera requisição (mão de obra/consumível).";
+          }
         } catch (reqErr) {
           const msg =
             reqErr instanceof Error ? reqErr.message : "Erro na requisição";
@@ -1375,7 +1398,7 @@ export async function processMrpForSalesOrder(
         const line = results.find(
           (r) => r.sales_order_item_id === anchor.salesOrderItemId
         );
-        line?.purchase_orders.push(req);
+        if (req) line?.purchase_orders.push(req);
       } catch (reqErr) {
         const msg =
           reqErr instanceof Error ? reqErr.message : "Erro na requisição";
@@ -1577,7 +1600,7 @@ export async function processMrpForStockProductionOrder(
           productionOrderItemId: row.id,
           pcpDeadline: pcpDate,
         });
-        lineRes.purchase_orders.push(req);
+        if (req) lineRes.purchase_orders.push(req);
       } catch (reqErr) {
         const msg =
           reqErr instanceof Error ? reqErr.message : "Erro na requisição";

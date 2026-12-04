@@ -9,6 +9,8 @@ import {
   buildReceivableMovementDescription,
 } from "@/modules/finance/lib/financial-movements";
 import { todayIsoSaoPaulo } from "@/shared/utils/date";
+import { lerFeriados } from "@/modules/agent/lib/feriados";
+import { criarCalendario } from "@/modules/agent/lib/relogio";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
@@ -19,6 +21,10 @@ export const runtime = "nodejs";
  *
  * GET  ?acao=pagar-hoje
  *   → contas a pagar reais (sem previsão) em aberto com vencimento até hoje.
+ * GET  ?acao=receber-vencidas   (regra do relógio, 05/12/2026)
+ *   → contas a receber reais em aberto já vencidas (D+1 em diante), com o nível:
+ *     "rascunho" (1–6 d.u. de atraso: HD Central prepara a cobrança no fio da NF, envio com OK do Helder)
+ *     "helder"   (7+ d.u.: o Helder decide — ligar, protestar, renegociar).
  *
  * POST { acao: "conciliar", conta?: "C6", dry_run?: boolean,
  *        linhas: [{ data: "AAAA-MM-DD", valor: -123.45, descricao: "PIX ..." }] }
@@ -54,7 +60,8 @@ async function getHandler(request: NextRequest) {
   if (typeof tenant !== "string") return tenant;
 
   const acao = request.nextUrl.searchParams.get("acao");
-  if (acao !== "pagar-hoje") return apiError("acao inválida (use pagar-hoje)", 400);
+  if (acao === "receber-vencidas") return receberVencidas(admin, tenant);
+  if (acao !== "pagar-hoje") return apiError("acao inválida (use pagar-hoje ou receber-vencidas)", 400);
 
   const today = todayIsoSaoPaulo();
   const { data, error } = await admin
@@ -98,6 +105,36 @@ async function getHandler(request: NextRequest) {
       atrasado: String(p.due_date) < today,
     })),
   });
+}
+
+async function receberVencidas(admin: Admin, tenant: string) {
+  const today = todayIsoSaoPaulo();
+  const db = asUntypedAdmin(admin);
+  const cal = criarCalendario(await lerFeriados(db));
+  const { data, error } = await admin
+    .from("receivables")
+    .select("id, client_name, document_number, description, current_amount, due_date, status, sales_order_id")
+    .eq("tenant_id", tenant)
+    .eq("is_forecast", false)
+    .in("status", ["pending", "partial", "overdue"])
+    .lt("due_date", today)
+    .order("due_date", { ascending: true });
+  if (error) return apiError("Erro ao ler contas a receber: " + error.message, 500);
+  const itens = (data ?? []).map((r) => {
+    const atraso = cal.uteisEntre(String(r.due_date), today);
+    return {
+      id: r.id,
+      cliente: r.client_name,
+      documento: r.document_number,
+      descricao: r.description,
+      valor: money(r.current_amount),
+      vencimento: r.due_date,
+      atraso_uteis: atraso,
+      nivel: atraso >= 7 ? "helder" : "rascunho",
+      dedupe_key: `cobrador:receber:${r.id}:${atraso >= 7 ? "helder" : "rascunho"}`,
+    };
+  });
+  return apiOk({ hoje: today, total: itens.length, valor: money(itens.reduce((s, x) => s + x.valor, 0)), itens });
 }
 
 type Linha = { data: string; valor: number; descricao?: string };
