@@ -76,6 +76,7 @@ export const PRAZO = {
   pc_rascunho: 1,
   pc_confirmar: 2,
   requisicao_antecedencia: 5,
+  requisicao_comprar: 1,
   expedido_entregue: 3,
   nf_tipo: 1,
   evento_medio: 1,
@@ -467,8 +468,13 @@ export async function montarRelogio(db: UntypedAdmin, tenant: string, hoje: stri
       null,
       {
         dono: "comprador",
-        passo: "virar PC (escolher fornecedor) ou marcar como estoque/consumo",
-        vence_em: prec ? cal.subUteis(prec, lead) : cal.somaUteis(iso(r.created_at)!, 1),
+        // Helder 04/12: comprar SEMPRE o quanto antes. O prazo do comprador é 1 d.u. após a requisição nascer;
+        // a data de necessidade do MRP é só o limite (se ela apertar antes disso, vale ela).
+        passo:
+          "comprar JÁ: virar PC pedindo ao fornecedor a data mais cedo possível e gravar essa data como chegada prevista" +
+          (prec ? ` (limite p/ chegar: ${prec.slice(8, 10)}/${prec.slice(5, 7)})` : "") +
+          " — ou marcar como estoque/consumo",
+        vence_em: [cal.somaUteis(iso(r.created_at)!, PRAZO.requisicao_comprar), ...(prec ? [cal.subUteis(prec, lead)] : [])].sort()[0],
       }
     );
   }
