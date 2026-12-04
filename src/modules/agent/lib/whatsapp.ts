@@ -178,7 +178,9 @@ export function chaveDoEnvio(numero: string, e: Envio): string {
 /** POST na Telnyx. Devolve o id da mensagem ou o erro (sem expor a chave). */
 export async function enviarTelnyx(numero: string, e: Envio, idempotencia: string) {
   const apiKey = (process.env.TELNYX_API_KEY ?? "").trim();
-  const from = (process.env.TELNYX_WHATSAPP_FROM ?? "").trim();
+  // Aceita o número salvo com ou sem "+", espaços ou traços: a Telnyx exige E.164 (+55...).
+  const fromNum = normalizarNumero(process.env.TELNYX_WHATSAPP_FROM);
+  const from = fromNum ? "+" + fromNum : "";
   if (!apiKey || !from) return { ok: false as const, erro: "TELNYX_API_KEY ou TELNYX_WHATSAPP_FROM não configurada", resposta: null };
   const whatsapp_message =
     e.kind === "texto"
