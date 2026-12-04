@@ -54,9 +54,9 @@ export async function acharContato(db: UntypedAdmin, tenantId: string, numero: s
   const vazio: Contato = { tipo: null, nome: null, customer_id: null, supplier_id: null };
   if (!chave) return vazio;
 
-  const forn = await db.from("suppliers").select("id, name, phone").eq("tenant_id", tenantId).not("phone", "is", null);
-  for (const s of (forn.data ?? []) as Array<{ id: string; name: string; phone: string }>) {
-    if (chaveTelefone(s.phone) === chave) return { tipo: "fornecedor", nome: s.name, customer_id: null, supplier_id: s.id };
+  const forn = await db.from("suppliers").select("id, name, phone, whatsapp_cobranca").eq("tenant_id", tenantId);
+  for (const s of (forn.data ?? []) as Array<{ id: string; name: string; phone: string | null; whatsapp_cobranca: string | null }>) {
+    if (chaveTelefone(s.whatsapp_cobranca) === chave || chaveTelefone(s.phone) === chave) return { tipo: "fornecedor", nome: s.name, customer_id: null, supplier_id: s.id };
   }
   const cli = await db.from("customers").select("id, name, phone").eq("tenant_id", tenantId).not("phone", "is", null);
   for (const c of (cli.data ?? []) as Array<{ id: string; name: string; phone: string }>) {
@@ -362,4 +362,26 @@ export function decidirTriagem(categoria: CategoriaNumero | null, contato: Conta
   if (categoria === "equipe") return "equipe";
   if (contato.tipo) return "caso";
   return COMERCIAL.test(texto ?? "") ? "caso" : "sem_assunto";
+}
+
+/* ------------------------------------------------------------------ */
+/* Cobrança de PC: número autorizado do fornecedor                     */
+/* ------------------------------------------------------------------ */
+
+export type FornecedorWhats = {
+  whatsapp_cobranca: string | null;
+  whatsapp_optin_em: string | null;
+  whatsapp_optin_numero: string | null;
+};
+
+/**
+ * Número que o robô pode usar para cobrar o fornecedor: suppliers.whatsapp_cobranca, só com aceite
+ * registrado (whatsapp_optin_em) no MESMO número (whatsapp_optin_numero). Sem isso → null + motivo.
+ */
+export function whatsappCobranca(s: FornecedorWhats | null): { numero: string | null; motivo: string | null } {
+  const n = normalizarNumero(s?.whatsapp_cobranca);
+  if (!n) return { numero: null, motivo: "fornecedor sem whatsapp_cobranca no cadastro" };
+  if (!s?.whatsapp_optin_em) return { numero: null, motivo: "fornecedor sem aceite (whatsapp_optin_em) registrado" };
+  if (normalizarNumero(s.whatsapp_optin_numero) !== n) return { numero: null, motivo: "aceite registrado em outro número" };
+  return { numero: n, motivo: null };
 }

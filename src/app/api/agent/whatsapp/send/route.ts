@@ -16,6 +16,8 @@ import {
   normalizarNumero,
   textoDoEnvio,
   type Envio,
+  type FornecedorWhats,
+  whatsappCobranca,
 } from "@/modules/agent/lib/whatsapp";
 
 export const dynamic = "force-dynamic";
@@ -116,6 +118,16 @@ async function postHandler(request: NextRequest) {
       return recusa(db, tenantId, agentId, `PC ${pc} já está '${po.status}': nada a cobrar.`, 409, entrada);
     }
     if (hoje.pcs.has(pc)) return recusa(db, tenantId, agentId, `PC ${pc} já foi cobrado hoje (1 por dia útil).`, 429, entrada);
+    // Só no número autorizado do fornecedor (whatsapp_cobranca com aceite no mesmo número).
+    const { data: forn } = await db
+      .from("suppliers")
+      .select("whatsapp_cobranca, whatsapp_optin_em, whatsapp_optin_numero")
+      .eq("id", contato.supplier_id)
+      .maybeSingle();
+    const autorizado = whatsappCobranca(forn as FornecedorWhats | null);
+    if (autorizado.numero !== numero) {
+      return recusa(db, tenantId, agentId, `Cobrança por WhatsApp não autorizada: ${autorizado.motivo ?? "número diferente do whatsapp_cobranca"}.`, 403, entrada);
+    }
   } else {
     // 5. Qualquer outro envio passa pela fila de aprovações
     const texto = textoDoEnvio(envio);
