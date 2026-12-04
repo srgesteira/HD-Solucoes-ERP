@@ -235,10 +235,22 @@ export type LeituraWebhook = {
   desconhecidos: Array<{ motivo: string; bruto: Obj }>;
 };
 
-/** Acha o objeto que tem `entry[]` (Meta) dentro do envelope da Telnyx, onde quer que esteja. */
+const temValue = (c: Obj) => ["messages", "statuses", "message_echoes"].some((k) => Array.isArray(c?.[k]));
+
+/**
+ * Acha o corpo Meta dentro do envelope da Telnyx.
+ * Formato REAL (teste 04/12 11:10): data.payload JÁ É o `value` da Meta
+ *   { messaging_product, metadata, contacts[], messages[] } — sem entry/changes.
+ *   messages[].id = id da Telnyx (UUID); messages[].foreign_id = wamid da Meta.
+ * Também aceita o envelope completo da Meta (entry[].changes[].value), por segurança.
+ */
 function acharMeta(ev: Obj): Obj | null {
   const candidatos = [ev?.data?.payload, ev?.data?.payload?.body, ev?.data, ev?.payload, ev];
-  for (const c of candidatos) if (c && typeof c === "object" && Array.isArray(c.entry)) return c;
+  for (const c of candidatos) {
+    if (!c || typeof c !== "object") continue;
+    if (Array.isArray(c.entry)) return c;
+    if (temValue(c)) return { entry: [{ changes: [{ field: "messages", value: c }] }] };
+  }
   return null;
 }
 
@@ -278,7 +290,7 @@ export function lerWebhookMeta(ev: Obj): LeituraWebhook | null {
     for (const ch of changes) {
       const v = (ch?.value ?? {}) as Obj;
       const nomes = new Map<string, string>();
-      for (const c of (v.contacts ?? []) as Obj[]) if (c?.wa_id && c?.profile?.name) nomes.set(String(c.wa_id), String(c.profile.name));
+      for (const c of (v.contacts ?? []) as Obj[]) if (c?.wa_id && c?.profile?.name) nomes.set(normalizarNumero(c.wa_id) ?? String(c.wa_id), String(c.profile.name));
       let usado = false;
 
       for (const m of (v.messages ?? []) as Obj[]) {
@@ -286,7 +298,7 @@ export function lerWebhookMeta(ev: Obj): LeituraWebhook | null {
         const numero = normalizarNumero(m?.from);
         if (!numero || !m?.id) { out.desconhecidos.push({ motivo: "mensagem sem from/id", bruto: m }); continue; }
         const { tipo, texto } = textoMeta(m);
-        out.mensagens.push({ direcao: "entrada", id: String(m.id), numero, nome_perfil: nomes.get(String(m.from)) ?? null, tipo, texto, enviado_em: quandoMeta(m.timestamp), bruto: m });
+        out.mensagens.push({ direcao: "entrada", id: String(m.id), numero, nome_perfil: nomes.get(numero) ?? null, tipo, texto, enviado_em: quandoMeta(m.timestamp), bruto: m });
       }
       for (const m of (v.message_echoes ?? []) as Obj[]) {
         usado = true;
