@@ -9,6 +9,8 @@ import type { UntypedAdmin } from "@/shared/db/supabase/untyped-tables";
  */
 
 export const TELNYX_API = "https://api.telnyx.com/v2/messages/whatsapp";
+/** Messaging Profile "HD Industrial WhatsApp" (Telnyx). Pode trocar por TELNYX_MESSAGING_PROFILE_ID. */
+const PERFIL_MENSAGENS = () => (process.env.TELNYX_MESSAGING_PROFILE_ID ?? "").trim() || "4001a241-77a7-45bb-9b8c-ff9f0971032d";
 
 /** Modelo pré-autorizado pelo Helder (30/11): cobrança de previsão de PC, só para fornecedor. */
 export const MODELO_COBRANCA_PC = "cobranca_pedido_compra";
@@ -196,7 +198,8 @@ export async function enviarTelnyx(numero: string, e: Envio, idempotencia: strin
   const r = await fetch(TELNYX_API, {
     method: "POST",
     headers: { authorization: `Bearer ${apiKey}`, "content-type": "application/json", "idempotency-key": idempotencia },
-    body: JSON.stringify({ from, to: "+" + numero, whatsapp_message }),
+    // Número da coexistência não é número Telnyx: sem messaging_profile_id a Telnyx recusa com 10004 "Invalid source number".
+    body: JSON.stringify({ from, to: "+" + numero, messaging_profile_id: PERFIL_MENSAGENS(), whatsapp_message }),
     signal: AbortSignal.timeout(15_000),
   }).catch((err: Error) => ({ ok: false, status: 0, json: async () => ({ errors: [{ detail: err.message }] }) }) as unknown as Response);
   const corpo = (await r.json().catch(() => ({}))) as { data?: { id?: string }; errors?: Array<{ code?: string; title?: string; detail?: string }> };
