@@ -4,7 +4,7 @@ import { apiError, apiOk } from "@/modules/core/lib/http";
 import { createSupabaseAdminClient } from "@/shared/db/supabase/admin";
 import { asUntypedAdmin, type UntypedAdmin } from "@/shared/db/supabase/untyped-tables";
 import { writeAuditLog } from "@/modules/agent/lib/governance";
-import { acharContato, assinaturaValida, lerWebhookMeta, normalizarNumero, wamidDe, type MsgWebhook } from "@/modules/agent/lib/whatsapp";
+import { acharContato, assinaturaValida, lerWebhookMeta, midiaDe, normalizarNumero, wamidDe, type MsgWebhook } from "@/modules/agent/lib/whatsapp";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
@@ -56,7 +56,7 @@ async function gravarMensagem(db: UntypedAdmin, tenantId: string, m: MsgWebhook,
     nome_contato: contato.nome ?? (m.nome_perfil ? `${m.nome_perfil} (perfil WhatsApp)` : null),
     texto: m.texto,
     tipo: m.tipo,
-    midia_url: null, // Meta manda id da mídia, não URL: fica no payload
+    midia_url: m.midia,
     enviado_em: m.enviado_em,
     customer_id: contato.customer_id,
     supplier_id: contato.supplier_id,
@@ -173,6 +173,7 @@ export async function POST(request: NextRequest) {
         nome_perfil: null,
         tipo,
         texto: texto ? String(texto).slice(0, 8000) : null,
+        midia: midiaDe(body),
         enviado_em: Number.isFinite(ts) && ts > 0 ? new Date(ts * 1000).toISOString() : String(p.received_at ?? data.occurred_at ?? new Date().toISOString()),
         bruto: data,
       }, ev);

@@ -225,6 +225,7 @@ export type MsgWebhook = {
   nome_perfil: string | null; // contacts[].profile.name (só na entrada)
   tipo: string;
   texto: string | null;
+  midia: string | null; // URL da mídia quando a Telnyx manda (formato do perfil); Meta manda só id → null
   enviado_em: string;
   bruto: Obj;
 };
@@ -256,6 +257,12 @@ function acharMeta(ev: Obj): Obj | null {
 }
 
 /** Texto legível de qualquer tipo de mensagem da Meta (texto, legenda, botão, lista, reação...). */
+export function midiaDe(m: Obj): string | null {
+  const tipo = String(m?.type ?? "");
+  const u = m?.[tipo]?.url;
+  return u ? String(u) : null;
+}
+
 export function textoMeta(m: Obj): { tipo: string; texto: string | null } {
   const tipo = String(m?.type ?? "desconhecido");
   const p = (m?.[tipo] ?? {}) as Obj;
@@ -305,14 +312,14 @@ export function lerWebhookMeta(ev: Obj): LeituraWebhook | null {
         const numero = normalizarNumero(m?.from);
         if (!numero || !m?.id) { out.desconhecidos.push({ motivo: "mensagem sem from/id", bruto: m }); continue; }
         const { tipo, texto } = textoMeta(m);
-        out.mensagens.push({ direcao: "entrada", id: String(m.id), wamid: wamidDe(m), numero, nome_perfil: nomes.get(numero) ?? null, tipo, texto, enviado_em: quandoMeta(m.timestamp), bruto: m });
+        out.mensagens.push({ direcao: "entrada", id: String(m.id), wamid: wamidDe(m), numero, nome_perfil: nomes.get(numero) ?? null, tipo, texto, midia: midiaDe(m), enviado_em: quandoMeta(m.timestamp), bruto: m });
       }
       for (const m of (v.message_echoes ?? []) as Obj[]) {
         usado = true;
         const numero = normalizarNumero(m?.to);
         if (!numero || !m?.id) { out.desconhecidos.push({ motivo: "eco sem to/id", bruto: m }); continue; }
         const { tipo, texto } = textoMeta(m);
-        out.mensagens.push({ direcao: "eco_celular", id: String(m.id), wamid: wamidDe(m), numero, nome_perfil: null, tipo, texto, enviado_em: quandoMeta(m.timestamp), bruto: m });
+        out.mensagens.push({ direcao: "eco_celular", id: String(m.id), wamid: wamidDe(m), numero, nome_perfil: null, tipo, texto, midia: midiaDe(m), enviado_em: quandoMeta(m.timestamp), bruto: m });
       }
       for (const s of (v.statuses ?? []) as Obj[]) {
         usado = true;
