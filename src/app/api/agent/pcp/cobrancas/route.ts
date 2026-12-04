@@ -16,7 +16,7 @@ export const runtime = "nodejs";
  * `ja_cobrado_hoje` evita repetir no mesmo dia.
  */
 type PC = { id: string; po_number: string; status: string; expected_delivery: string | null; supplier_id: string | null };
-type Forn = FornecedorWhats & { id: string; name: string; contact_person: string | null; email: string | null };
+type Forn = FornecedorWhats & { id: string; name: string; contact_person: string | null; email: string | null; whatsapp_cobranca_contato: string | null };
 
 export async function GET(request: NextRequest) {
   const auth = await authenticateAgent(request, "pcp.cobrancas", { skipWindow: true, skipRateLimit: true });
@@ -39,7 +39,7 @@ export async function GET(request: NextRequest) {
   if (ids.length) {
     const { data: fs } = await auth.db
       .from("suppliers")
-      .select("id, name, contact_person, email, whatsapp_cobranca, whatsapp_optin_em, whatsapp_optin_numero")
+      .select("id, name, contact_person, email, whatsapp_cobranca, whatsapp_cobranca_contato, whatsapp_optin_em, whatsapp_optin_numero")
       .in("id", ids);
     for (const f of (fs ?? []) as Forn[]) forn.set(f.id, f);
   }
@@ -75,11 +75,19 @@ export async function GET(request: NextRequest) {
       envio_whatsapp: w.numero
         ? {
             to: w.numero,
-            template: { name: MODELO_COBRANCA_PC, params: [f?.contact_person || f?.name || "", `o pedido de compra ${pc.po_number}`] },
+            template: { name: MODELO_COBRANCA_PC, params: [saudacao(f), `o pedido de compra ${pc.po_number}`] },
             pc: pc.po_number,
           }
         : null,
     };
   });
   return apiOk({ hoje, total: itens.length, itens });
+}
+
+/** {{1}} do modelo: quem atende o WhatsApp de cobrança; senão o 1º nome do contato (sem telefones/observações); senão a empresa. */
+function saudacao(f: Forn | null | undefined): string {
+  const w = (f?.whatsapp_cobranca_contato ?? "").trim();
+  if (w) return w.slice(0, 60);
+  const c = (f?.contact_person ?? "").split(/[(·,;/\n]/)[0].trim();
+  return (c || f?.name || "").slice(0, 60);
 }
