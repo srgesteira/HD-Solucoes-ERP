@@ -1,5 +1,6 @@
 import type { SupabaseClient } from "@supabase/supabase-js";
 import type { Database } from "@/modules/core/types/database";
+import { asUntypedAdmin } from "@/shared/db/supabase/untyped-tables";
 import { recordProductPriceHistory } from "@/modules/engenharia/lib/products/product-price-history";
 import {
   roundBomCost,
@@ -37,7 +38,20 @@ export async function recalculateProductCost(
     return sum + q * roundBomCost(Number(comp.unit_cost ?? 0));
   }, 0);
 
-  const rounded = roundBomCost(totalCost);
+  // Embalagem (04/12/2026): % sobre o custo dos materiais (sem mão de obra); é só valor, não consome estoque.
+  const { data: pai } = await asUntypedAdmin(admin)
+    .from("products")
+    .select("embalagem_pct")
+    .eq("id", productId)
+    .eq("tenant_id", tenantId)
+    .maybeSingle();
+  const embalagemPct = Number((pai as { embalagem_pct?: number | null } | null)?.embalagem_pct ?? 0);
+  const materiais = list
+    .filter((comp) => !comp.is_labor)
+    .reduce((sum, comp) => sum + Number(comp.quantity ?? 0) * roundBomCost(Number(comp.unit_cost ?? 0)), 0);
+  const embalagem = embalagemPct > 0 ? (materiais * embalagemPct) / 100 : 0;
+
+  const rounded = roundBomCost(totalCost + embalagem);
 
   await recordProductPriceHistory(admin, tenantId, productId, {
     priceType: "production_cost",
