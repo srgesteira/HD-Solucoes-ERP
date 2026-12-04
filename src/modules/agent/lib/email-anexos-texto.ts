@@ -4,7 +4,7 @@ const MAX_TEXTO = 60_000;
 
 const ext = (nome: string) => (nome.split(".").pop() ?? "").toLowerCase();
 
-/** Texto do anexo. PDF (unpdf), CSV/TXT/XML/JSON. Planilha e imagem: sem leitor por enquanto. */
+/** Texto do anexo. PDF (unpdf), planilha (SheetJS), CSV/TXT/XML/JSON. Imagem: sem leitor (sem OCR). */
 export async function extrairTexto(nome: string, tipo: string, buf: Buffer): Promise<{ leitura: string; texto: string | null }> {
   const e = ext(nome);
   try {
@@ -17,8 +17,17 @@ export async function extrairTexto(nome: string, tipo: string, buf: Buffer): Pro
     if (["csv", "txt", "xml", "json"].includes(e) || /^text\//i.test(tipo)) {
       return { leitura: "ok", texto: buf.toString("utf8").slice(0, MAX_TEXTO) };
     }
-    if (["xls", "xlsx", "xlsm", "ods"].includes(e) || /sheet|excel/i.test(tipo)) {
-      return { leitura: "sem_leitor (planilha: falta biblioteca de leitura)", texto: null };
+    if (["xls", "xlsx", "xlsm", "ods"].includes(e) || /sheet|excel|opendocument\.spreadsheet/i.test(tipo)) {
+      // SheetJS oficial (cdn.sheetjs.com). Cada aba vira CSV com ";" — linhas vazias saem.
+      const XLSX = await import("xlsx");
+      const wb = XLSX.read(buf, { type: "buffer", cellDates: true });
+      const partes: string[] = [];
+      for (const nomeAba of wb.SheetNames) {
+        const csv = XLSX.utils.sheet_to_csv(wb.Sheets[nomeAba], { FS: ";", blankrows: false, strip: true });
+        if (csv.trim()) partes.push(`--- aba: ${nomeAba} ---\n${csv.trim()}`);
+      }
+      const t = partes.join("\n\n");
+      return t ? { leitura: "ok", texto: t.slice(0, MAX_TEXTO) } : { leitura: "planilha vazia", texto: null };
     }
     return { leitura: "sem_leitor", texto: null };
   } catch (err) {
