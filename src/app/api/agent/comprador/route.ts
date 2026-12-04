@@ -317,7 +317,8 @@ async function postHandler(request: NextRequest) {
     if (acao === "planejar") {
       const so = await acharPv(admin, tenant, String(b.pv ?? ""));
       if (typeof so === "string") return apiError(so, 404);
-      if (so.mrp_processed) return apiError(`${so.order_number} já foi planejado (MRP rodado).`, 400);
+      // refazer=true: roda de novo (OPs existentes são reaproveitadas; só completa as requisições).
+      if (so.mrp_processed && b.refazer !== true) return apiError(`${so.order_number} já foi planejado (MRP rodado). Use refazer:true para completar as requisições.`, 400);
       const r = await processMrpForSalesOrder(admin, tenant, userId, so.id, true, { createTracePurchaseOrders: true });
       const abertas = await requisicoesDoPv(admin, tenant, so.id);
       return apiOk({

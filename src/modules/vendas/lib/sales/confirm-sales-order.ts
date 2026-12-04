@@ -133,7 +133,8 @@ export async function rodarMrpDaConfirmacao(admin: Admin, tenantId: string, id: 
   if (!row) return { rodou: false, motivo: "Pedido não encontrado." };
   if (row.mrp_processed) return { rodou: false, motivo: "MRP já rodado neste pedido." };
   try {
-    const r = await processMrpForSalesOrder(admin, tenantId, userId, id, true, { createTracePurchaseOrders: false });
+    // createTracePurchaseOrders = cria as REQUISIÇÕES rastreadas ao PV (não emite PC). O Helder quer OPs + requisições.
+    const r = await processMrpForSalesOrder(admin, tenantId, userId, id, true, { createTracePurchaseOrders: true });
     const ops = [...new Set(r.lines.map((l) => l.production_order_id).filter((x): x is string => typeof x === "string" && !!x))];
     const reqs = new Set<string>();
     for (const l of r.lines) for (const p of l.purchase_orders) reqs.add(p.id);
