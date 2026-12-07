@@ -241,7 +241,7 @@ function ReceiveNfPanel({
 
       {comNota === "nao" ? (
         <p className="text-amber-700">
-          O material entra no estoque e a conta fica como <b>previsão</b> até a nota chegar. Se a NF não vier em 5 dias úteis, o Comprador cobra o fornecedor.
+          O material entra no estoque e a conta fica como <b>previsão</b> até a nota chegar. Se a NF não vier em 7 dias úteis, o Comprador cobra o fornecedor.
         </p>
       ) : null}
 

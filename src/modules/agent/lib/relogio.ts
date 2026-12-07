@@ -75,8 +75,8 @@ export const PRAZO = {
   pv_planejar: 1,
   pc_rascunho: 1,
   pc_confirmar: 2,
-  /** PC recebido sem NF: cobrar a nota do fornecedor após 5 d.u. (07/12). */
-  pc_aguardando_nf: 5,
+  /** PC recebido sem NF: cobrar a nota do fornecedor após 7 d.u. (Helder, 07/12). */
+  pc_aguardando_nf: 7,
   requisicao_antecedencia: 5,
   requisicao_comprar: 1,
   expedido_entregue: 3,
