@@ -337,6 +337,25 @@ async function postHandler(request: NextRequest) {
       });
     }
 
+    // 07/12/2026 (Helder): { acao:"descartar", requisicoes:[ids] } → requisição aberta (rascunho, sem PC) vira "dismissed".
+    // Interno: não fala com fornecedor. Só mexe em requisição ainda aberta.
+    if (acao === "descartar") {
+      const ids = Array.isArray(b.requisicoes) ? b.requisicoes.filter((x): x is string => typeof x === "string").slice(0, 200) : [];
+      if (!ids.length) return apiError("Informe requisicoes: [ids].", 400);
+      const { data, error } = await asUntypedAdmin(admin)
+        .from("purchase_order_items")
+        .update({ status: "dismissed" })
+        .eq("tenant_id", tenant)
+        .eq("is_suggestion", false)
+        .eq("status", "draft")
+        .is("purchase_order_id", null)
+        .in("id", ids)
+        .select("id");
+      if (error) return apiError("Erro ao descartar: " + error.message, 500);
+      const feitos = ((data ?? []) as Array<{ id: string }>).map((d) => d.id);
+      return apiOk({ descartadas: feitos.length, ignoradas: ids.filter((i) => !feitos.includes(i)) });
+    }
+
     if (acao === "emitir_pc") {
       const trava = await travaEfeitoExternoDoRobo(request, tenant, "comprador.emitir_pc");
       if (trava) return trava;
