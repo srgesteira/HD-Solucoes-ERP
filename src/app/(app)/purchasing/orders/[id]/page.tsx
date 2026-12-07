@@ -62,6 +62,11 @@ interface PurchaseOrderHeader {
   id: string;
   po_number: string;
   status: string;
+  /** Estágio fiscal do recebimento (07/12): aguardando | lancada | null (legado). */
+  nf_status?: string | null;
+  nf_numero?: string | null;
+  nf_data?: string | null;
+  total?: number | null;
 }
 
 async function fetchOrderHeader(id: string): Promise<PurchaseOrderHeader> {
@@ -108,15 +113,173 @@ async function cancelPurchaseOrder(id: string): Promise<void> {
   await patchOrder(id, { status: "cancelled" });
 }
 
-async function receivePurchaseOrder(id: string): Promise<void> {
+type ReceiveBody = {
+  data_chegada_fisica?: string;
+  aguardando_nf?: boolean;
+  nf_numero?: string;
+  nf_data?: string;
+  nf_valor?: number;
+};
+
+async function receivePurchaseOrder(id: string, body: ReceiveBody): Promise<void> {
   const res = await fetch(`/api/purchasing/orders/${id}/receive`, {
     method: "POST",
     credentials: "include",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
   });
   const json = (await res.json().catch(() => ({}))) as { error?: string };
   if (!res.ok) {
     throw new Error(json.error ?? "Erro ao finalizar recebimento");
   }
+}
+
+async function postNf(id: string, body: Record<string, unknown>): Promise<string[]> {
+  const res = await fetch(`/api/purchasing/orders/${id}/nf`, {
+    method: "POST",
+    credentials: "include",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  const json = (await res.json().catch(() => ({}))) as {
+    error?: string;
+    payables?: { warnings?: string[] };
+  };
+  if (!res.ok) throw new Error(json.error ?? "Erro ao lançar NF");
+  return json.payables?.warnings ?? [];
+}
+
+const todayIso = () =>
+  new Date().toLocaleDateString("en-CA", { timeZone: "America/Sao_Paulo" });
+
+/**
+ * Recebimento em 2 estágios (07/12/2026):
+ *  - chegou COM nota → recebe e já lança a NF (conta real pelo vencimento da NF);
+ *  - chegou SEM nota → "Recebido – aguardando NF" (estoque entra, conta fica em previsão);
+ *  - depois, "Lançar NF" efetiva a conta.
+ * Sempre pede confirmação explícita (nada é recebido com um clique só).
+ */
+function ReceiveNfPanel({
+  mode,
+  pending,
+  onReceive,
+  onNf,
+}: {
+  mode: "receber" | "lancar_nf";
+  pending: boolean;
+  onReceive: (body: ReceiveBody) => void;
+  onNf: (body: Record<string, unknown>) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const [comNota, setComNota] = useState<"sim" | "nao" | "">(mode === "lancar_nf" ? "sim" : "");
+  const [chegada, setChegada] = useState(todayIso());
+  const [nfNumero, setNfNumero] = useState("");
+  const [nfData, setNfData] = useState("");
+  const [nfValor, setNfValor] = useState("");
+  const [dias, setDias] = useState("");
+
+  const input =
+    "h-9 rounded-md border border-slate-300 bg-white px-2 text-sm text-slate-800";
+
+  if (!open) {
+    return (
+      <Button type="button" disabled={pending} onClick={() => setOpen(true)}>
+        {pending ? <Loader2 className="h-4 w-4 animate-spin" /> : <PackageCheck className="h-4 w-4" />}
+        {mode === "receber" ? "Registrar chegada do material" : "Lançar NF do fornecedor"}
+      </Button>
+    );
+  }
+
+  const nfOk = nfNumero.trim() !== "" && /^\d{4}-\d{2}-\d{2}$/.test(nfData);
+
+  return (
+    <div className="w-full space-y-3 rounded-md border border-slate-200 bg-slate-50 p-3 text-sm">
+      {mode === "receber" ? (
+        <>
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="font-medium text-slate-700">Chegada física:</span>
+            <input type="date" className={input} value={chegada} max={todayIso()} onChange={(e) => setChegada(e.target.value)} />
+          </div>
+          <div className="flex flex-wrap items-center gap-4">
+            <span className="font-medium text-slate-700">Veio com a nota fiscal?</span>
+            <label className="inline-flex items-center gap-1">
+              <input type="radio" name="comnota" checked={comNota === "sim"} onChange={() => setComNota("sim")} /> Sim
+            </label>
+            <label className="inline-flex items-center gap-1">
+              <input type="radio" name="comnota" checked={comNota === "nao"} onChange={() => setComNota("nao")} /> Não — aguardando NF
+            </label>
+          </div>
+        </>
+      ) : (
+        <p className="text-slate-600">
+          Material já recebido. Ao lançar a NF, a previsão vira conta a pagar real com o vencimento da nota.
+        </p>
+      )}
+
+      {comNota === "sim" ? (
+        <div className="flex flex-wrap items-end gap-2">
+          <label className="flex flex-col gap-1">
+            <span className="text-xs text-slate-500">Nº da NF</span>
+            <input className={input} value={nfNumero} onChange={(e) => setNfNumero(e.target.value)} />
+          </label>
+          <label className="flex flex-col gap-1">
+            <span className="text-xs text-slate-500">Emissão da NF</span>
+            <input type="date" className={input} value={nfData} onChange={(e) => setNfData(e.target.value)} />
+          </label>
+          <label className="flex flex-col gap-1">
+            <span className="text-xs text-slate-500">Valor da NF (R$)</span>
+            <input className={input} inputMode="decimal" value={nfValor} onChange={(e) => setNfValor(e.target.value)} />
+          </label>
+          {mode === "lancar_nf" ? (
+            <label className="flex flex-col gap-1">
+              <span className="text-xs text-slate-500">Prazo (dias da NF) — vazio = do PC</span>
+              <input className={input} inputMode="numeric" value={dias} onChange={(e) => setDias(e.target.value)} />
+            </label>
+          ) : null}
+        </div>
+      ) : null}
+
+      {comNota === "nao" ? (
+        <p className="text-amber-700">
+          O material entra no estoque e a conta fica como <b>previsão</b> até a nota chegar. Se a NF não vier em 5 dias úteis, o Comprador cobra o fornecedor.
+        </p>
+      ) : null}
+
+      <div className="flex flex-wrap gap-2">
+        <Button
+          type="button"
+          disabled={pending || !comNota || (comNota === "sim" && !nfOk)}
+          onClick={() => {
+            const v = nfValor.trim();
+            const valor = v ? Number(v.includes(",") ? v.replace(/\./g, "").replace(",", ".") : v) : undefined;
+            if (mode === "lancar_nf") {
+              onNf({
+                nf_numero: nfNumero.trim(),
+                nf_data: nfData,
+                ...(valor !== undefined ? { nf_valor: valor } : {}),
+                ...(dias.trim() ? { payment_days_to_first_due: Number(dias) } : {}),
+              });
+            } else if (comNota === "nao") {
+              onReceive({ data_chegada_fisica: chegada, aguardando_nf: true });
+            } else {
+              onReceive({
+                data_chegada_fisica: chegada,
+                nf_numero: nfNumero.trim(),
+                nf_data: nfData,
+                ...(valor !== undefined ? { nf_valor: valor } : {}),
+              });
+            }
+          }}
+        >
+          {pending ? <Loader2 className="h-4 w-4 animate-spin" /> : <PackageCheck className="h-4 w-4" />}
+          Confirmar
+        </Button>
+        <Button type="button" variant="outline" disabled={pending} onClick={() => setOpen(false)}>
+          Cancelar
+        </Button>
+      </div>
+    </div>
+  );
 }
 
 type StatusTone =
@@ -345,10 +508,35 @@ export default function PurchaseOrderDetailPage() {
       orderSummary.status !== "cancelled"
   );
 
+  const refreshAll = async () => {
+    await queryClient.invalidateQueries({ queryKey: ["purchasing-order", orderId] });
+    await queryClient.invalidateQueries({ queryKey: ["purchasing-order-header", orderId] });
+    await queryClient.invalidateQueries({ queryKey: ["purchasing-orders"] });
+    await queryClient.invalidateQueries({ queryKey: ["purchasing-orders-board"] });
+    await queryClient.invalidateQueries({ queryKey: ["finance-payables"] });
+    await refetch();
+  };
+
+  const nfMutation = useMutation({
+    mutationFn: (body: Record<string, unknown>) => postNf(orderId!, body),
+    onSuccess: async (warnings) => {
+      toast.success("NF lançada — conta a pagar efetivada pelo vencimento da nota.");
+      for (const w of warnings) toast.warning(w);
+      await refreshAll();
+    },
+    onError: (err: Error) => {
+      toast.error(err.message ?? "Erro ao lançar NF.");
+    },
+  });
+
   const receiveMutation = useMutation({
-    mutationFn: () => receivePurchaseOrder(orderId!),
-    onSuccess: async () => {
-      toast.success("Recebimento finalizado e custos actualizados.");
+    mutationFn: (body: ReceiveBody) => receivePurchaseOrder(orderId!, body),
+    onSuccess: async (_d, body) => {
+      toast.success(
+        body.aguardando_nf
+          ? "Material recebido — aguardando NF (conta fica em previsão)."
+          : "Recebimento finalizado e custos actualizados."
+      );
       await queryClient.invalidateQueries({
         queryKey: ["purchasing-order", orderId],
       });
@@ -648,18 +836,19 @@ export default function PurchaseOrderDetailPage() {
         }}
         totalsFooter={
           canReceive ? (
-            <Button
-              type="button"
-              disabled={receiveMutation.isPending}
-              onClick={() => void receiveMutation.mutateAsync()}
-            >
-              {receiveMutation.isPending ? (
-                <Loader2 className="h-4 w-4 animate-spin" />
-              ) : (
-                <PackageCheck className="h-4 w-4" />
-              )}
-              Conferido / finalizar recebimento
-            </Button>
+            <ReceiveNfPanel
+              mode="receber"
+              pending={receiveMutation.isPending}
+              onReceive={(body) => void receiveMutation.mutateAsync(body)}
+              onNf={() => undefined}
+            />
+          ) : orderSummary?.status === "received" && orderSummary?.nf_status === "aguardando" && canPurchasing ? (
+            <ReceiveNfPanel
+              mode="lancar_nf"
+              pending={nfMutation.isPending}
+              onReceive={() => undefined}
+              onNf={(body) => void nfMutation.mutateAsync(body)}
+            />
           ) : orderSummary?.status === "received" ? (
             <Link
               href={`/faturamento/entrada/${orderId}`}

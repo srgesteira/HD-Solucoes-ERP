@@ -96,6 +96,7 @@ const PO_STATUSES_WITH_PAYABLES = new Set([
   "confirmed",
   "partial",
   "received",
+  "received_awaiting_nf",
 ]);
 
 export function purchaseOrderPayableTotal(
@@ -240,6 +241,23 @@ function payableRowIsMutable(row: PayableRow): boolean {
   return (
     !row.amount_locked && row.status === "pending" && !hasPayment
   );
+}
+
+/**
+ * Pseudo-status usado só para cálculo de AP: PC recebido mas ainda sem NF
+ * (nf_status = 'aguardando'). As parcelas continuam como PREVISÃO.
+ */
+export const PO_PAYABLES_STATUS_AWAITING_NF = "received_awaiting_nf";
+
+/** Status a passar para o reconcile de AP, considerando o estágio da NF. */
+export function payablesStatusForPurchaseOrder(
+  status: string,
+  nfStatus: string | null | undefined
+): string {
+  if (status === "received" && nfStatus === "aguardando") {
+    return PO_PAYABLES_STATUS_AWAITING_NF;
+  }
+  return status;
 }
 
 function isForecastForPurchaseOrderStatus(status: string): boolean {
@@ -885,4 +903,213 @@ export async function effectivatePurchaseOrderPayables(
     sync,
     confirmed: confirmed.updated,
   };
+}
+
+const PO_PAYABLES_SELECT =
+  "id, po_number, order_date, expected_delivery, actual_delivery, supplier_id, is_suggestion, subtotal, discount, tax, total_ipi, freight_cost, insurance_cost, other_costs, total_tax_non_creditable, payment_installments, payment_days_to_first_due, payment_days_between_installments";
+
+/**
+ * Estágio 1 — "Recebido, aguardando NF": garante as parcelas do PC como PREVISÃO,
+ * com vencimento estimado a partir da chegada física (actual_delivery) + prazo do PC.
+ * Não confirma nada: a conta só vira real quando a NF for lançada.
+ */
+export async function keepPurchaseOrderPayablesAsForecast(
+  admin: Admin,
+  tenantId: string,
+  purchaseOrderId: string
+): Promise<SyncPayablesResult> {
+  const { data: po, error } = await admin
+    .from("purchase_orders")
+    .select(PO_PAYABLES_SELECT)
+    .eq("id", purchaseOrderId)
+    .eq("tenant_id", tenantId)
+    .maybeSingle();
+  if (error) throw new Error(error.message);
+  if (!po) throw new Error("Pedido de compra não encontrado.");
+
+  const order = purchaseOrderRowToPayablesInput(po);
+  await generatePayablesForPurchaseOrder(admin, tenantId, order);
+  const sync = await reconcilePayablesForPurchaseOrder(
+    admin,
+    tenantId,
+    order,
+    PO_PAYABLES_STATUS_AWAITING_NF
+  );
+  // Rótulo visível no caixa / contas a pagar.
+  await admin
+    .from("accounts_payable")
+    .update({ notes: "Aguardando NF do fornecedor (previsão)" })
+    .eq("tenant_id", tenantId)
+    .eq("purchase_order_id", purchaseOrderId)
+    .eq("status", "pending")
+    .eq("is_forecast", true);
+  return sync;
+}
+
+export type PurchaseOrderInvoiceInput = {
+  nf_numero: string;
+  /** AAAA-MM-DD — data de emissão da NF (base do vencimento). */
+  nf_data: string;
+  nf_valor?: number | null;
+  /** Prazo da NF em dias a partir da emissão (se omitido, usa o do PC). */
+  payment_days_to_first_due?: number;
+  payment_days_between_installments?: number;
+  payment_installments?: number;
+  /** Parcelas exatas da fatura da NF (prevalecem sobre o prazo). */
+  parcelas?: Array<{ vencimento: string; valor: number }>;
+};
+
+export type PurchaseOrderInvoiceResult = {
+  baseDate: string;
+  confirmed: number;
+  parcelasAplicadas: number;
+  warnings: string[];
+};
+
+/**
+ * Estágio 2 — "Faturado, NF lançada": grava a NF no PC e transforma a previsão
+ * em conta real com o vencimento da NF. Com `parcelas`, usa exatamente os
+ * vencimentos/valores da fatura; sem elas, emissão + prazo.
+ */
+export async function registerPurchaseOrderInvoice(
+  admin: Admin,
+  tenantId: string,
+  purchaseOrderId: string,
+  input: PurchaseOrderInvoiceInput
+): Promise<PurchaseOrderInvoiceResult> {
+  const warnings: string[] = [];
+  const nfData = dayOnlyIso(input.nf_data);
+  if (!nfData) throw new Error("nf_data inválida (AAAA-MM-DD).");
+
+  const { data: po, error } = await admin
+    .from("purchase_orders")
+    .select((PO_PAYABLES_SELECT + ", total, status, notes") as typeof PO_PAYABLES_SELECT)
+    .eq("id", purchaseOrderId)
+    .eq("tenant_id", tenantId)
+    .maybeSingle();
+  if (error) throw new Error(error.message);
+  if (!po) throw new Error("Pedido de compra não encontrado.");
+  const row = po as unknown as { total: number | null; status: string; notes: string | null; po_number: string };
+
+  const totalPc = purchaseOrderPayableTotal(purchaseOrderRowToPayablesInput(po));
+  if (input.nf_valor != null && Math.abs(Number(input.nf_valor) - totalPc) > 0.01) {
+    warnings.push(
+      `Valor da NF (R$ ${Number(input.nf_valor).toFixed(2)}) diferente do PC (R$ ${totalPc.toFixed(2)}).`
+    );
+  }
+
+  const patch: Record<string, unknown> = {
+    nf_status: "lancada",
+    nf_numero: input.nf_numero,
+    nf_data: nfData,
+    nf_valor: input.nf_valor ?? null,
+    nf_lancada_em: new Date().toISOString(),
+  };
+  if (input.payment_days_to_first_due !== undefined) patch.payment_days_to_first_due = input.payment_days_to_first_due;
+  if (input.payment_days_between_installments !== undefined)
+    patch.payment_days_between_installments = input.payment_days_between_installments;
+  if (input.payment_installments !== undefined) patch.payment_installments = input.payment_installments;
+  if (warnings.length) {
+    const prev = row.notes?.trim() ?? "";
+    const note = `[NF ${input.nf_numero}] ${warnings.join(" ")}`;
+    patch.notes = (prev ? `${prev}\n${note}` : note).slice(0, 8000);
+  }
+  const { error: upErr } = await admin
+    .from("purchase_orders")
+    .update(patch as never)
+    .eq("id", purchaseOrderId)
+    .eq("tenant_id", tenantId);
+  if (upErr) throw new Error(upErr.message);
+
+  // Vencimentos a partir da NF (prazo do PC ou o informado).
+  const eff = await effectivatePurchaseOrderPayables(admin, tenantId, purchaseOrderId, {
+    invoiceIssueDate: nfData,
+    payment_days_to_first_due: input.payment_days_to_first_due,
+    payment_days_between_installments: input.payment_days_between_installments,
+    payment_installments: input.payment_installments,
+  });
+  warnings.push(...eff.sync.warnings);
+
+  // Parcelas exatas da fatura: sobrescrevem vencimento/valor das parcelas pendentes.
+  let parcelasAplicadas = 0;
+  if (input.parcelas?.length) {
+    const { data: aps, error: apErr } = await admin
+      .from("accounts_payable")
+      .select("id, installment_index, status, original_amount, current_amount, amount_locked")
+      .eq("tenant_id", tenantId)
+      .eq("purchase_order_id", purchaseOrderId)
+      .eq("source_kind", PAYABLE_SOURCE_PO)
+      .order("installment_index", { ascending: true });
+    if (apErr) throw new Error(apErr.message);
+    const rows = aps ?? [];
+    const n = input.parcelas.length;
+    for (let i = 0; i < n; i++) {
+      const p = input.parcelas[i]!;
+      const venc = dayOnlyIso(p.vencimento);
+      if (!venc) {
+        warnings.push(`Parcela ${i + 1}: vencimento inválido.`);
+        continue;
+      }
+      const r = rows.find((x) => (x.installment_index ?? 0) === i + 1);
+      const valor = Math.round(Number(p.valor) * 100) / 100;
+      const desc = `Parcela ${i + 1}/${n} — PC ${row.po_number} — NF ${input.nf_numero}`;
+      if (!r) {
+        const { error: insErr } = await admin.from("accounts_payable").insert({
+          tenant_id: tenantId,
+          purchase_order_id: purchaseOrderId,
+          source_kind: PAYABLE_SOURCE_PO,
+          installment_index: i + 1,
+          is_forecast: false,
+          amount_locked: false,
+          description: desc,
+          category: "Fornecedor",
+          supplier_id: po.supplier_id,
+          original_amount: valor,
+          current_amount: valor,
+          due_date: venc,
+          status: "pending",
+          notes: null,
+        });
+        if (insErr) warnings.push(`Criar parcela ${i + 1}: ${insErr.message}`);
+        else parcelasAplicadas += 1;
+        continue;
+      }
+      if (r.status !== "pending" || Math.abs(Number(r.current_amount) - Number(r.original_amount)) > 0.001) {
+        warnings.push(`Parcela ${i + 1} já tem pagamento — não alterada.`);
+        continue;
+      }
+      const { error: e2 } = await admin
+        .from("accounts_payable")
+        .update({
+          due_date: venc,
+          original_amount: valor,
+          current_amount: valor,
+          description: desc,
+          is_forecast: false,
+          amount_locked: true,
+          notes: null,
+        })
+        .eq("id", r.id)
+        .eq("tenant_id", tenantId);
+      if (e2) warnings.push(`Parcela ${i + 1}: ${e2.message}`);
+      else parcelasAplicadas += 1;
+    }
+    for (const r of rows) {
+      const idx = r.installment_index ?? 0;
+      if (idx > n && r.status === "pending" && Math.abs(Number(r.current_amount) - Number(r.original_amount)) <= 0.001) {
+        await admin.from("accounts_payable").delete().eq("id", r.id).eq("tenant_id", tenantId);
+      }
+    }
+  } else {
+    // Sem parcelas explícitas: só limpa o rótulo de previsão.
+    await admin
+      .from("accounts_payable")
+      .update({ notes: null })
+      .eq("tenant_id", tenantId)
+      .eq("purchase_order_id", purchaseOrderId)
+      .eq("status", "pending")
+      .eq("notes", "Aguardando NF do fornecedor (previsão)");
+  }
+
+  return { baseDate: eff.baseDate, confirmed: eff.confirmed, parcelasAplicadas, warnings };
 }

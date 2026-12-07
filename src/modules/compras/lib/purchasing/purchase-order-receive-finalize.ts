@@ -4,7 +4,10 @@ import {
   applyPurchaseOrderReceive,
   type ReceivePurchaseOrderResult,
 } from "@/modules/compras/lib/purchasing/purchase-order-receive";
-import { effectivatePurchaseOrderPayables } from "@/modules/compras/lib/purchasing/purchase-payables";
+import {
+  effectivatePurchaseOrderPayables,
+  keepPurchaseOrderPayablesAsForecast,
+} from "@/modules/compras/lib/purchasing/purchase-payables";
 import { todayIsoSaoPaulo } from "@/shared/utils/date";
 
 type Admin = SupabaseClient<Database>;
@@ -21,6 +24,16 @@ export type FinalizePurchaseOrderReceiveOptions = {
   payment_days_to_first_due?: number;
   payment_days_between_installments?: number;
   payment_installments?: number;
+  /**
+   * Estágio 1 (07/12): material chegou SEM nota. Dá entrada no estoque, marca
+   * nf_status = 'aguardando' e mantém as contas a pagar como PREVISÃO.
+   */
+  awaitingInvoice?: boolean;
+  /** Data da chegada física (AAAA-MM-DD). Base da previsão quando aguardando NF. */
+  materialArrivalDate?: string;
+  /** Número/valor da NF, quando o recebimento já vem com nota. */
+  invoiceNumber?: string | null;
+  invoiceAmount?: number | null;
 };
 
 export type FinalizePurchaseOrderReceiveResult = {
@@ -51,14 +64,30 @@ export async function finalizePurchaseOrderReceive(
 
   const invoiceIssueDate =
     dayOnly(options?.invoiceIssueDate) ?? dayOnly(options?.actualDelivery);
-  const materialEntryDate =
-    invoiceIssueDate ?? todayIsoSaoPaulo();
+  const arrival = dayOnly(options?.materialArrivalDate);
+  const awaiting = options?.awaitingInvoice === true && !invoiceIssueDate;
+  const materialEntryDate = awaiting
+    ? arrival ?? todayIsoSaoPaulo()
+    : invoiceIssueDate ?? arrival ?? todayIsoSaoPaulo();
 
   const paymentPatch: Database["public"]["Tables"]["purchase_orders"]["Update"] =
     {
       status: "received",
       actual_delivery: materialEntryDate,
     };
+  const nfPatch: Record<string, unknown> = awaiting
+    ? { nf_status: "aguardando" }
+    : invoiceIssueDate
+      ? {
+          nf_status: "lancada",
+          nf_data: invoiceIssueDate,
+          nf_numero: options?.invoiceNumber ?? null,
+          nf_valor: options?.invoiceAmount ?? null,
+          nf_lancada_em: new Date().toISOString(),
+        }
+      : {};
+  if (arrival) nfPatch.data_chegada_fisica = arrival;
+  Object.assign(paymentPatch as Record<string, unknown>, nfPatch);
 
   if (options?.payment_days_to_first_due !== undefined) {
     paymentPatch.payment_days_to_first_due = options.payment_days_to_first_due;
@@ -81,6 +110,16 @@ export async function finalizePurchaseOrderReceive(
 
   if (error) throw new Error(error.message);
   if (!data) throw new Error("Pedido não encontrado após recebimento.");
+
+  if (awaiting) {
+    await keepPurchaseOrderPayablesAsForecast(admin, tenantId, orderId);
+    return {
+      order: data,
+      receive,
+      payablesConfirmed: 0,
+      payablesBaseDate: materialEntryDate,
+    };
+  }
 
   const effectivated = await effectivatePurchaseOrderPayables(
     admin,

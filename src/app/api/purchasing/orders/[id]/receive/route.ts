@@ -60,9 +60,34 @@ export async function POST(request: NextRequest, { params }: Params) {
   }
 
   // Norma v1.2 item 4: chegada física opcional no corpo { data_chegada_fisica: "AAAA-MM-DD" } (≠ data de registro).
+  // Estágio da NF (07/12): { aguardando_nf: true } = material chegou sem nota (AP fica em previsão);
+  // { nf_numero, nf_data, nf_valor? } = chegou com nota (AP real a partir da NF).
   let chegada: string | null = null;
+  let aguardandoNf = false;
+  let nfNumero: string | null = null;
+  let nfData: string | null = null;
+  let nfValor: number | null = null;
   try {
-    const b = (await request.json().catch(() => null)) as { data_chegada_fisica?: unknown } | null;
+    const b = (await request.json().catch(() => null)) as {
+      data_chegada_fisica?: unknown;
+      aguardando_nf?: unknown;
+      nf_numero?: unknown;
+      nf_data?: unknown;
+      nf_valor?: unknown;
+    } | null;
+    aguardandoNf = b?.aguardando_nf === true;
+    if (b?.nf_numero) nfNumero = String(b.nf_numero).slice(0, 40);
+    if (b?.nf_data) {
+      const d = String(b.nf_data).slice(0, 10);
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(d)) return apiError("nf_data inválida (AAAA-MM-DD)", 400);
+      nfData = d;
+    }
+    if (b?.nf_valor !== undefined && b?.nf_valor !== null && b?.nf_valor !== "") {
+      const v = Number(b.nf_valor);
+      if (!Number.isFinite(v) || v < 0) return apiError("nf_valor inválido", 400);
+      nfValor = v;
+    }
+    if (aguardandoNf && nfData) return apiError("Informe aguardando_nf OU os dados da NF, não os dois.", 400);
     if (b?.data_chegada_fisica) {
       const d = String(b.data_chegada_fisica).slice(0, 10);
       const hoje = new Date().toLocaleDateString("en-CA", { timeZone: "America/Sao_Paulo" });
@@ -74,15 +99,21 @@ export async function POST(request: NextRequest, { params }: Params) {
   } catch { /* corpo vazio: segue sem chegada física */ }
 
   try {
-    const { order, receive } = await finalizePurchaseOrderReceive(
-      admin,
-      tenantId,
-      id
-    );
-    if (chegada) {
-      await admin.from("purchase_orders").update({ data_chegada_fisica: chegada } as never).eq("id", id).eq("tenant_id", tenantId);
-    }
-    return apiOk({ data: order, receive, data_chegada_fisica: chegada });
+    const { order, receive, payablesBaseDate, payablesConfirmed } =
+      await finalizePurchaseOrderReceive(admin, tenantId, id, {
+        awaitingInvoice: aguardandoNf,
+        materialArrivalDate: chegada ?? undefined,
+        invoiceIssueDate: nfData ?? undefined,
+        invoiceNumber: nfNumero,
+        invoiceAmount: nfValor,
+      });
+    return apiOk({
+      data: order,
+      receive,
+      data_chegada_fisica: chegada,
+      nf_status: aguardandoNf ? "aguardando" : nfData ? "lancada" : null,
+      payables: { baseDate: payablesBaseDate, confirmed: payablesConfirmed, forecast: aguardandoNf },
+    });
   } catch (err) {
     return apiError(
       err instanceof Error ? err.message : "Erro ao processar recebimento.",

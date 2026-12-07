@@ -75,6 +75,8 @@ export const PRAZO = {
   pv_planejar: 1,
   pc_rascunho: 1,
   pc_confirmar: 2,
+  /** PC recebido sem NF: cobrar a nota do fornecedor após 5 d.u. (07/12). */
+  pc_aguardando_nf: 5,
   requisicao_antecedencia: 5,
   requisicao_comprar: 1,
   expedido_entregue: 3,
@@ -446,6 +448,32 @@ export async function montarRelogio(db: UntypedAdmin, tenant: string, hoje: stri
         { dono: "pcp", passo: "chegada do material (cobrar se atrasar) e receber no ERP", vence_em: iso(c.expected_delivery)! },
         { dono: "pcp", passo: "chegada do material", vence_em: hoje }
       );
+    }
+  }
+
+  // PC recebido sem nota (estágio "aguardando NF", 07/12): cobrar a NF do fornecedor.
+  {
+    const { data: semNf } = await db
+      .from("purchase_orders")
+      .select("id, po_number, total, actual_delivery, data_chegada_fisica, supplier:suppliers(name)")
+      .eq("tenant_id", tenant)
+      .eq("is_suggestion", false)
+      .eq("status", "received")
+      .eq("nf_status", "aguardando");
+    type SemNf = {
+      po_number: string;
+      total: number | null;
+      actual_delivery: string | null;
+      data_chegada_fisica: string | null;
+      supplier: { name: string | null } | null;
+    };
+    for (const c of (semNf ?? []) as unknown as SemNf[]) {
+      const chegou = iso(c.data_chegada_fisica) ?? iso(c.actual_delivery) ?? hoje;
+      add("pc", c.po_number, `PC ${c.po_number} ${c.supplier?.name ?? ""} — aguardando NF`.trim(), c.total, null, {
+        dono: "comprador",
+        passo: "cobrar a nota fiscal do fornecedor (material já chegou) e lançar a NF no PC",
+        vence_em: cal.somaUteis(chegou, PRAZO.pc_aguardando_nf),
+      });
     }
   }
 

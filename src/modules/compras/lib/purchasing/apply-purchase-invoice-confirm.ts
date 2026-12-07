@@ -4,6 +4,7 @@ import type { PurchaseInvoiceConfirmInput } from "@/shared/contracts/purchase-in
 import { applyInventoryInbound } from "@/modules/almoxarifado/lib/inventory-inbound";
 import { INVENTORY_ORIGIN } from "@/modules/almoxarifado/lib/inventory-origins";
 import { finalizePurchaseOrderReceive } from "@/modules/compras/lib/purchasing/purchase-order-receive-finalize";
+import { registerPurchaseOrderInvoice } from "@/modules/compras/lib/purchasing/purchase-payables";
 import { recordProductPriceHistory } from "@/modules/engenharia/lib/products/product-price-history";
 import { propagateComponentCostChange } from "@/modules/engenharia/lib/products/propagate-component-cost";
 
@@ -23,6 +24,8 @@ async function refreshPurchaseOrderStatus(
   purchaseOrderId: string,
   finalizeOpts?: {
     actualDelivery?: string;
+    invoiceNumber?: string | null;
+    invoiceAmount?: number | null;
     payment_days_to_first_due?: number;
     payment_days_between_installments?: number;
     payment_installments?: number;
@@ -49,13 +52,26 @@ async function refreshPurchaseOrderStatus(
     const { data: existing, error: poErr } = await admin
       .from("purchase_orders")
       .select(
-        "id, status, po_number, order_date, expected_delivery, actual_delivery, supplier_id, is_suggestion, subtotal, discount, tax, total_icms, total_ipi, total_tax_base, freight_cost, insurance_cost, other_costs, total_tax_non_creditable, payment_installments, payment_days_to_first_due, payment_days_between_installments"
+        "id, status, po_number, order_date, expected_delivery, actual_delivery, supplier_id, is_suggestion, subtotal, discount, tax, total_icms, total_ipi, total_tax_base, freight_cost, insurance_cost, other_costs, total_tax_non_creditable, payment_installments, payment_days_to_first_due, payment_days_between_installments, nf_status" as "id, status, po_number, order_date, expected_delivery, actual_delivery, supplier_id, is_suggestion, subtotal, discount, tax, total_icms, total_ipi, total_tax_base, freight_cost, insurance_cost, other_costs, total_tax_non_creditable, payment_installments, payment_days_to_first_due, payment_days_between_installments"
       )
       .eq("id", purchaseOrderId)
       .eq("tenant_id", tenantId)
       .eq("is_suggestion", false)
       .maybeSingle();
     if (poErr) throw new Error(poErr.message);
+    const nfStatus = (existing as unknown as { nf_status?: string | null } | null)?.nf_status ?? null;
+    // Estágio 2 (07/12): PC já recebido aguardando a nota → lança a NF e efetiva as contas.
+    if (existing && existing.status === "received" && nfStatus === "aguardando" && finalizeOpts?.actualDelivery) {
+      await registerPurchaseOrderInvoice(admin, tenantId, purchaseOrderId, {
+        nf_numero: finalizeOpts.invoiceNumber ?? "s/n",
+        nf_data: finalizeOpts.actualDelivery,
+        nf_valor: finalizeOpts.invoiceAmount ?? null,
+        payment_days_to_first_due: finalizeOpts.payment_days_to_first_due,
+        payment_days_between_installments: finalizeOpts.payment_days_between_installments,
+        payment_installments: finalizeOpts.payment_installments,
+      });
+      return;
+    }
     if (existing && existing.status !== "received") {
       await finalizePurchaseOrderReceive(
         admin,
@@ -64,6 +80,8 @@ async function refreshPurchaseOrderStatus(
         finalizeOpts
           ? {
               invoiceIssueDate: finalizeOpts.actualDelivery,
+              invoiceNumber: finalizeOpts.invoiceNumber ?? null,
+              invoiceAmount: finalizeOpts.invoiceAmount ?? null,
               payment_days_to_first_due: finalizeOpts.payment_days_to_first_due,
               payment_days_between_installments:
                 finalizeOpts.payment_days_between_installments,
@@ -247,6 +265,8 @@ export async function applyPurchaseInvoiceConfirm(
 
   const finalizeOpts = {
     actualDelivery: inv.issueDate,
+    invoiceNumber: inv.invoiceNumber ?? null,
+    invoiceAmount: inv.totalAmount ?? null,
     payment_days_to_first_due: input.payment_days_to_first_due,
     payment_days_between_installments: input.payment_days_between_installments,
     payment_installments: input.payment_installments,

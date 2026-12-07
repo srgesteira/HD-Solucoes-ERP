@@ -29,6 +29,7 @@ import {
   ensurePayablesForPurchaseOrder,
   ensurePayablesSyncedForPurchaseOrder,
   purchaseOrderRowToPayablesInput,
+  payablesStatusForPurchaseOrder,
 } from "@/modules/compras/lib/purchasing/purchase-payables";
 import { sortPurchaseOrderItemsByLineNumber } from "@/modules/compras/lib/purchasing/purchase-order-items-order";
 import { todayIsoSaoPaulo } from "@/shared/utils/date";
@@ -214,7 +215,7 @@ export async function PUT(request: NextRequest, { params }: Params) {
   const { data: existingOrder, error: existingErr } = await admin
     .from("purchase_orders")
     .select(
-      "id, status, po_number, order_date, expected_delivery, actual_delivery, supplier_id, is_suggestion, subtotal, discount, tax, total_icms, total_ipi, total_tax_base, freight_cost, insurance_cost, other_costs, total_tax_non_creditable, payment_installments, payment_days_to_first_due, payment_days_between_installments, payment_installment_amounts"
+      "id, status, po_number, order_date, expected_delivery, actual_delivery, supplier_id, is_suggestion, subtotal, discount, tax, total_icms, total_ipi, total_tax_base, freight_cost, insurance_cost, other_costs, total_tax_non_creditable, payment_installments, payment_days_to_first_due, payment_days_between_installments, payment_installment_amounts, nf_status" as "id, status, po_number, order_date, expected_delivery, actual_delivery, supplier_id, is_suggestion, subtotal, discount, tax, total_icms, total_ipi, total_tax_base, freight_cost, insurance_cost, other_costs, total_tax_non_creditable, payment_installments, payment_days_to_first_due, payment_days_between_installments, payment_installment_amounts"
     )
     .eq("id", id)
     .eq("tenant_id", tenantId)
@@ -626,14 +627,19 @@ export async function PUT(request: NextRequest, { params }: Params) {
           previousStatus,
           currentStatus: data.status,
         });
+  // Defeito corrigido em 07/12: PC recebido com NF já lançada (ou legado sem estágio)
+  // nunca tem as contas recalculadas por edição — o vencimento é o da NF.
+  // PC "aguardando NF" recalcula, mas mantém as parcelas como PREVISÃO.
+  const nfStatus = (existingOrder as unknown as { nf_status?: string | null }).nf_status ?? null;
+  const nfTravada = data.status === "received" && nfStatus !== "aguardando";
   const payablesReconcile =
-    transitioningToReceived
+    transitioningToReceived || nfTravada
       ? undefined
       : await ensurePayablesSyncedForPurchaseOrder(
           admin,
           tenantId,
           payablesOrder,
-          data.status,
+          payablesStatusForPurchaseOrder(data.status, nfStatus),
           payablesChangedFields
         );
 
