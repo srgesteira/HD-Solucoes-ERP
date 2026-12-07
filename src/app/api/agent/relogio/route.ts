@@ -6,6 +6,7 @@ import { getCurrentTenantId, isCurrentUserTenantAdmin } from "@/modules/core/lib
 import { todayIsoSaoPaulo } from "@/shared/utils/date";
 import { authenticateAgent, comLogDoRobo, travaEfeitoExternoDoRobo } from "@/modules/agent/lib/governance";
 import { lerFeriados } from "@/modules/agent/lib/feriados";
+import { falhasDeEntrega, textoFalhas } from "@/modules/agent/lib/listas-robos";
 import { ETAPAS, criarCalendario, montarRelogio, textoRelogio, PRAZO, type Etapa } from "@/modules/agent/lib/relogio";
 import { MODELOS, MODELOS_APROVADOS, followupInicio, primeiroNome, type Toque } from "@/modules/agent/lib/followup-modelos";
 import { loadTenantMailConfig } from "@/shared/utils/email/load-tenant-mail-config";
@@ -54,7 +55,9 @@ async function getHandler(request: NextRequest) {
     const etapa = sp.get("etapa") as Etapa | null;
     const max = Math.min(200, Math.max(1, Number(sp.get("max") ?? 25) || 25));
     if (sp.get("formato") === "texto") {
-      return new NextResponse(textoRelogio(r, { dono, max }), {
+      // 07/12/2026: robô que rodou "sucesso" sem entregar entra no topo do resumo das 8h (Auditor lê este texto).
+      const falhas = textoFalhas(await falhasDeEntrega(db, tenant).catch(() => []));
+      return new NextResponse((falhas ? falhas + "\n" : "") + textoRelogio(r, { dono, max }), {
         headers: { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" },
       });
     }
@@ -67,6 +70,7 @@ async function getHandler(request: NextRequest) {
       vencidos: filtra(r.vencidos).slice(0, max),
       total_vencidos: filtra(r.vencidos).length,
       faturar: r.faturar,
+      falhas_entrega: await falhasDeEntrega(db, tenant).catch(() => []),
       ...(sp.get("itens") === "1" ? { itens: filtra(r.itens) } : {}),
     });
   } catch (e) {

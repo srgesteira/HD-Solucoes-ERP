@@ -7,6 +7,8 @@ import { createServerSupabaseClient } from "@/shared/db/supabase/server";
 import { calculateMaterialRequirements, processMrpForSalesOrder } from "@/modules/pcp/lib/mrp-service";
 import { issueRequisitionsAsPurchaseOrder } from "@/modules/compras/lib/purchasing/requisition-issue";
 
+import { requisicoesAbertas, textoListaComprador, dedupeComprador } from "@/modules/agent/lib/listas-robos";
+import { todayIsoSaoPaulo } from "@/shared/utils/date";
 import { comLogDoRobo, travaEfeitoExternoDoRobo } from "@/modules/agent/lib/governance";
 import { exigirAprovacao } from "@/modules/agent/lib/approvals";
 import { contextoFornecedorItem, limiteValidade } from "@/modules/agent/lib/learning";
@@ -132,6 +134,12 @@ async function getHandler(request: NextRequest) {
   const pvParam = request.nextUrl.searchParams.get("pv");
 
   try {
+    // ?lista=1 (07/12/2026): TODAS as requisições abertas, numeradas — a lista do Comprador das 7h30.
+    if (request.nextUrl.searchParams.get("lista") === "1") {
+      const hoje = todayIsoSaoPaulo();
+      const itens = await requisicoesAbertas(db, tenant);
+      return apiOk({ hoje, total: itens.length, dedupe_key: dedupeComprador(hoje), itens, texto: itens.length ? textoListaComprador(itens, hoje) : "" });
+    }
     if (!pvParam) {
       const { data: pvs } = await db
         .from("sales_orders")

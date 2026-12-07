@@ -6,6 +6,7 @@ import { asUntypedAdmin, type UntypedAdmin } from "@/shared/db/supabase/untyped-
 import { authenticateAgent } from "@/modules/agent/lib/governance";
 import { LIMITE_AGUARDANDO_MIN, minutosUteis } from "@/modules/agent/lib/tempo-util";
 import { lerFeriados } from "@/modules/agent/lib/feriados";
+import { falhasDeEntrega } from "@/modules/agent/lib/listas-robos";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
@@ -83,12 +84,17 @@ export async function GET(request: NextRequest) {
   for (const e of lista) contagem[e.status] = (contagem[e.status] ?? 0) + 1;
 
   const ap = (aprov.data ?? []) as Array<{ status: string; decided_at: string | null }>;
+  // 07/12/2026: "sucesso" sem entregar, havendo itens com o robô, é falha.
+  const falhas = await falhasDeEntrega(db, tenantId, agora).catch(() => []);
+  const falhaDe = new Map(falhas.map((f) => [f.robo, f.motivo]));
   return apiOk({
     agora: agora.toISOString(),
     robos: ((robos.data ?? []) as Array<{ slug: string; name: string; status: string; last_seen_at: string | null }>).map((r) => ({
       ...r,
       ...(porRobo[r.slug] ?? { ok: 0, erro: 0, recusado: 0, ultimo_ok: null }),
+      falha_entrega: falhaDe.get(r.slug) ?? null,
     })),
+    falhas_entrega: falhas,
     eventos: { contagem, itens: lista.slice(0, 100) },
     aprovacoes: {
       pendentes: ap.filter((a) => a.status === "pendente").length,
