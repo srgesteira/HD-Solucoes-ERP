@@ -6,6 +6,7 @@ import { getCurrentTenantId, isCurrentUserTenantAdmin } from "@/modules/core/lib
 import { createServerSupabaseClient } from "@/shared/db/supabase/server";
 import { calculateMaterialRequirements, processMrpForSalesOrder } from "@/modules/pcp/lib/mrp-service";
 import { issueRequisitionsAsPurchaseOrder } from "@/modules/compras/lib/purchasing/requisition-issue";
+import { ensurePayablesForPurchaseOrder, purchaseOrderRowToPayablesInput } from "@/modules/compras/lib/purchasing/purchase-payables";
 
 import { requisicoesAbertas, textoListaComprador, dedupeComprador } from "@/modules/agent/lib/listas-robos";
 import { todayIsoSaoPaulo } from "@/shared/utils/date";
@@ -379,6 +380,131 @@ async function postHandler(request: NextRequest) {
       return apiOk({ emitido: true, resultado: r });
     }
 
+    // 07/12/2026 (Helder): compra já feita por fora (Mercado Livre, balcão, cartão) → registrar o PC no ERP.
+    // { acao:"compra_avulsa", requisicoes:[{id, qtd?, preco_unit}], fornecedor_id? | fornecedor_nome?,
+    //   vencimento:"AAAA-MM-DD", observacao?, pv?, aprovacao_id? }
+    // Reabre requisição descartada (sem PC), ajusta qtd/preço, emite o PC já "confirmed" (compra feita)
+    // e gera a conta a pagar com o vencimento informado. Interno: não fala com fornecedor. Passa por /aprovacoes.
+    if (acao === "compra_avulsa") {
+      const db = asUntypedAdmin(admin);
+      const linhas = Array.isArray(b.requisicoes)
+        ? (b.requisicoes as Array<{ id?: unknown; qtd?: unknown; preco_unit?: unknown }>)
+            .filter((r) => typeof r?.id === "string")
+            .map((r) => ({
+              id: String(r.id),
+              qtd: r.qtd == null ? null : Number(r.qtd),
+              preco: Number(r.preco_unit),
+            }))
+        : [];
+      if (!linhas.length) return apiError("Informe requisicoes: [{id, qtd?, preco_unit}].", 400);
+      if (linhas.some((l) => !(l.preco >= 0) || (l.qtd != null && !(l.qtd > 0))))
+        return apiError("preco_unit (>= 0) e qtd (> 0) precisam ser números.", 400);
+      const venc = typeof b.vencimento === "string" ? b.vencimento.trim() : "";
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(venc)) return apiError("Informe vencimento: AAAA-MM-DD.", 400);
+      const obs = typeof b.observacao === "string" ? b.observacao.trim().slice(0, 500) : "";
+
+      const { data: reqs } = await db
+        .from("purchase_order_items")
+        .select("id, description, quantity, unit, status, purchase_order_id")
+        .eq("tenant_id", tenant)
+        .eq("is_suggestion", false)
+        .in("id", linhas.map((l) => l.id));
+      const achadas = (reqs ?? []) as Array<{
+        id: string; description: string; quantity: number; unit: string; status: string; purchase_order_id: string | null;
+      }>;
+      if (achadas.length !== linhas.length) return apiError("Requisição não encontrada.", 404);
+      const ruim = achadas.find((r) => r.purchase_order_id || !["draft", "dismissed"].includes(r.status));
+      if (ruim) return apiError(`Requisição ${ruim.id.slice(0, 8)} já está num PC ou não está aberta/descartada.`, 400);
+
+      // Fornecedor: id, ou nome (acha ativo pelo nome; se não existir, cadastra depois da aprovação).
+      let fornecedorId = typeof b.fornecedor_id === "string" && b.fornecedor_id.trim() ? b.fornecedor_id.trim() : null;
+      const fornecedorNome = typeof b.fornecedor_nome === "string" ? b.fornecedor_nome.trim().slice(0, 120) : "";
+      let fornecedorLabel = fornecedorNome;
+      if (fornecedorId) {
+        const { data: f } = await db.from("suppliers").select("name").eq("id", fornecedorId).eq("tenant_id", tenant).maybeSingle();
+        if (!f) return apiError("fornecedor_id não encontrado.", 404);
+        fornecedorLabel = String(f.name);
+      } else if (fornecedorNome) {
+        const { data: fs } = await db
+          .from("suppliers")
+          .select("id, name")
+          .eq("tenant_id", tenant)
+          .eq("is_active", true)
+          .ilike("name", fornecedorNome)
+          .limit(1);
+        const f = (fs ?? [])[0] as { id: string; name: string } | undefined;
+        if (f) { fornecedorId = f.id; fornecedorLabel = f.name; }
+      } else return apiError("Informe fornecedor_id ou fornecedor_nome.", 400);
+
+      const total = linhas.reduce((s, l) => {
+        const r = achadas.find((a) => a.id === l.id)!;
+        return s + (l.qtd ?? Number(r.quantity)) * l.preco;
+      }, 0);
+      const itensTxt = linhas
+        .map((l) => {
+          const r = achadas.find((a) => a.id === l.id)!;
+          return `${l.qtd ?? r.quantity} ${r.unit} ${r.description} @ R$ ${l.preco.toFixed(2)}`;
+        })
+        .join("; ");
+      const chave = `avulsa:${fornecedorLabel.toLowerCase()}:${linhas.map((l) => l.id).sort().join(",")}`.slice(0, 120);
+      const aprov = await exigirAprovacao(request, tenant, "comprador", b.aprovacao_id, {
+        acao: "compra.pedido",
+        chave,
+        resumo: `Registrar compra já feita — ${fornecedorLabel}: ${itensTxt} · total R$ ${total.toFixed(2)} · vence ${venc}${b.pv ? ` · ${String(b.pv)}` : ""}`,
+        dados: { fornecedor_id: fornecedorId, fornecedor: fornecedorLabel, requisicoes: linhas, vencimento: venc, total, observacao: obs, pv: b.pv ?? null },
+      });
+      if (!aprov.ok) return aprov.response;
+
+      if (!fornecedorId) {
+        const base = fornecedorNome.normalize("NFD").replace(/[̀-ͯ]/g, "").toUpperCase().replace(/[^A-Z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 20) || "FORN";
+        for (let i = 0; i < 5 && !fornecedorId; i++) {
+          const { data: novo, error } = await db
+            .from("suppliers")
+            .insert({ tenant_id: tenant, code: i ? `${base}-${i + 1}` : base, name: fornecedorNome, is_active: true, notes: "Cadastrado pelo Comprador (compra avulsa)." })
+            .select("id")
+            .single();
+          if (novo) fornecedorId = (novo as { id: string }).id;
+          else if (error?.code !== "23505") return apiError("Erro ao cadastrar fornecedor: " + (error?.message ?? ""), 500);
+        }
+        if (!fornecedorId) return apiError("Não consegui gerar código para o fornecedor.", 500);
+      }
+
+      for (const l of linhas) {
+        const r = achadas.find((a) => a.id === l.id)!;
+        const qtd = l.qtd ?? Number(r.quantity);
+        const { error } = await db
+          .from("purchase_order_items")
+          .update({ status: "draft", quantity: qtd, unit_price: l.preco, total_price: Math.round(qtd * l.preco * 100) / 100 })
+          .eq("tenant_id", tenant)
+          .eq("id", l.id)
+          .is("purchase_order_id", null);
+        if (error) return apiError("Erro ao reabrir requisição: " + error.message, 500);
+      }
+
+      const r = await issueRequisitionsAsPurchaseOrder(admin, tenant, userId, linhas.map((l) => l.id), { supplier_id: fornecedorId });
+      const { data: po } = await db
+        .from("purchase_orders")
+        .select("id, po_number, order_date, expected_delivery, actual_delivery, supplier_id, subtotal, discount, tax, total_ipi, freight_cost, insurance_cost, other_costs, total_tax_non_creditable, notes")
+        .eq("id", r.purchase_order_id)
+        .single();
+      const p = po as Record<string, unknown> & { order_date: string; expected_delivery: string | null; notes: string | null };
+      const baseData = String(p.expected_delivery ?? p.order_date).slice(0, 10);
+      const dias = Math.round((Date.parse(venc + "T12:00:00Z") - Date.parse(baseData + "T12:00:00Z")) / 86400000);
+      const notas = [p.notes, `Compra já feita (registrada pelo Comprador).${obs ? " " + obs : ""}`].filter(Boolean).join("\n");
+      const { error: upErr } = await db
+        .from("purchase_orders")
+        .update({ status: "confirmed", payment_installments: 1, payment_days_to_first_due: dias, payment_days_between_installments: 0, notes: notas, approved_by: userId, approved_at: new Date().toISOString() })
+        .eq("id", r.purchase_order_id);
+      if (upErr) return apiError("PC criado mas não confirmado: " + upErr.message, 500);
+      const contas = await ensurePayablesForPurchaseOrder(
+        admin,
+        tenant,
+        purchaseOrderRowToPayablesInput({ ...p, payment_installments: 1, payment_days_to_first_due: dias, payment_days_between_installments: 0, payment_installment_amounts: [] } as unknown as Parameters<typeof purchaseOrderRowToPayablesInput>[0]),
+        { previousStatus: "draft", currentStatus: "confirmed" }
+      );
+      return apiOk({ registrado: true, pc: r.po_number, purchase_order_id: r.purchase_order_id, fornecedor: fornecedorLabel, total, vencimento: venc, contas_a_pagar: contas });
+    }
+
     if (acao === "fornecedor_preferido") {
       const itens = Array.isArray(b.itens) ? (b.itens as Array<{ produto_id?: string; fornecedor_id?: string }>) : [];
       const db = asUntypedAdmin(admin);
@@ -395,7 +521,7 @@ async function postHandler(request: NextRequest) {
       return apiOk({ atualizados: out.filter((x) => x.endsWith("ok")).length, detalhes: out });
     }
 
-    return apiError('acao deve ser "planejar", "emitir_pc" ou "fornecedor_preferido".', 400);
+    return apiError('acao deve ser "planejar", "emitir_pc", "compra_avulsa", "descartar" ou "fornecedor_preferido".', 400);
   } catch (e) {
     return apiError(e instanceof Error ? e.message : "Erro no comprador.", 500);
   }
