@@ -44,6 +44,27 @@ async function gravarDesconhecido(db: UntypedAdmin, tenantId: string, cru: strin
   await writeAuditLog(db, { tenantId, agentId: null, actor: "sistema", action: "whatsapp.desconhecido", outcome: "ok", input: { motivo } });
 }
 
+/** Último nome já gravado para o número (eco e mensagens sem perfil herdam o nome conhecido). */
+async function ultimoNomeConhecido(db: UntypedAdmin, tenantId: string, numero: string): Promise<string | null> {
+  const { data } = await db
+    .from("whatsapp_mensagens")
+    .select("nome_contato")
+    .eq("tenant_id", tenantId)
+    .eq("numero", numero)
+    .not("nome_contato", "is", null)
+    .order("enviado_em", { ascending: false })
+    .limit(1);
+  return ((data?.[0] as { nome_contato?: string } | undefined)?.nome_contato as string) ?? null;
+}
+
+/** Nome do perfil no formato antigo da Telnyx (o campo muda de lugar conforme a versão). */
+function nomePerfilTelnyx(p: Pl, body: Pl): string | null {
+  const from = Array.isArray(p.from) ? (p.from[0] as Pl) : (p.from as Pl | undefined);
+  const contatos = (Array.isArray(body.contacts) ? body.contacts : Array.isArray(p.contacts) ? p.contacts : []) as Pl[];
+  const n = from?.profile_name ?? from?.name ?? from?.profile?.name ?? contatos[0]?.profile?.name ?? body.profile?.name ?? p.profile_name ?? null;
+  return n ? String(n).trim().slice(0, 120) || null : null;
+}
+
 /** Grava entrada/eco. Retorna "nova" | "duplicada"; lança erro para a Telnyx tentar de novo. */
 async function gravarMensagem(db: UntypedAdmin, tenantId: string, m: MsgWebhook, envelope: Pl) {
   const [contato, especial] = await Promise.all([acharContato(db, tenantId, m.numero), categoriaDoNumero(db, tenantId, m.numero)]);
@@ -55,7 +76,7 @@ async function gravarMensagem(db: UntypedAdmin, tenantId: string, m: MsgWebhook,
     wamid: m.wamid,
     direcao: m.direcao,
     numero: m.numero,
-    nome_contato: especial?.nome ?? contato.nome ?? (m.nome_perfil ? `${m.nome_perfil} (perfil WhatsApp)` : null),
+    nome_contato: especial?.nome ?? contato.nome ?? (m.nome_perfil ? `${m.nome_perfil} (perfil WhatsApp)` : await ultimoNomeConhecido(db, tenantId, m.numero)),
     triagem,
     texto: m.texto,
     tipo: m.tipo,
@@ -86,6 +107,10 @@ async function gravarMensagem(db: UntypedAdmin, tenantId: string, m: MsgWebhook,
     return "duplicada";
   }
   if (ins.error) throw new Error(ins.error.message);
+  if (linha.nome_contato && triagem !== "ignorado") {
+    // Mensagens antigas do mesmo número sem nome (ecos, perfil vazio) passam a ter o nome conhecido.
+    await db.from("whatsapp_mensagens").update({ nome_contato: linha.nome_contato }).eq("tenant_id", tenantId).eq("numero", m.numero).is("nome_contato", null);
+  }
   await writeAuditLog(db, {
     tenantId,
     agentId: null,
@@ -175,7 +200,7 @@ export async function POST(request: NextRequest) {
         id,
         wamid: wamidDe(body),
         numero,
-        nome_perfil: null,
+        nome_perfil: eco ? null : nomePerfilTelnyx(p, body),
         tipo,
         texto: texto ? String(texto).slice(0, 8000) : null,
         midia: midiaDe(body),
