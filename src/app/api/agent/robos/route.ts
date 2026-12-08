@@ -39,7 +39,7 @@ export const runtime = "nodejs";
  *   → boleto/fatura que chegou por e-mail vira conta a pagar REAL (não paga nada).
  *   → fornecedor tem que estar cadastrado (CNPJ ou nome); desconhecido ou CNPJ diferente → 409, fica com o Helder.
  *   → linha digitável (47 dígitos) é conferida: valor e vencimento embutidos têm que bater, senão 409.
- *   → mesma conta (fornecedor + vencimento + valor) já lançada → { ja_existe }, nada é criado.
+ *   → mesma conta (fornecedor + valor, vencimento a até 10 dias, inclusive a do PC) → { ja_existe }, nada é criado.
  *   → fornecedor com histórico de contas: lança direto (matriz: financeiro.lancar_previsao, baixo).
  *     Primeira conta do fornecedor: passa por /aprovacoes (financeiro.lancar_pagar_novo, alto).
  */
@@ -209,13 +209,15 @@ async function lancarPagar(request: NextRequest, admin: Admin, tenant: string, b
   if (cnpj && soDigitos(forn.document) && soDigitos(forn.document) !== cnpj)
     return apiError(`CNPJ do boleto (${cnpj}) é diferente do cadastro de ${forn.name}. Não lancei.`, 409, { cnpj_divergente: true });
 
-  // 3) Duplicado: mesmo fornecedor + vencimento + valor.
+  // 3) Duplicado: mesmo fornecedor + valor com vencimento até 10 dias de distância
+  //    (pega também a conta que já nasceu do PC, inclusive a previsão, com vencimento estimado).
   const { data: dups } = await db
     .from("accounts_payable")
-    .select("id, description, due_date, original_amount, current_amount, status")
+    .select("id, description, due_date, original_amount, current_amount, status, is_forecast, purchase_order_id")
     .eq("tenant_id", tenant)
     .eq("supplier_id", forn.id)
-    .eq("due_date", venc)
+    .gte("due_date", addDays(venc, -10))
+    .lte("due_date", addDays(venc, 10))
     .neq("status", "cancelled");
   const igual = ((dups ?? []) as Array<{ original_amount: number; current_amount: number }>).find(
     (d) => Math.abs(Number(d.original_amount) - valor) < 0.01 || Math.abs(Number(d.current_amount) - valor) < 0.01

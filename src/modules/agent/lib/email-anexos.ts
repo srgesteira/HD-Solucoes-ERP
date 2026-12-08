@@ -88,7 +88,8 @@ export async function guardarAnexos(
       .eq("tenant_id", tenantId).eq("pasta", pastaN).eq("uid", uid).eq("indice", a.indice)
       .maybeSingle();
     const antigo = ja as { id: number; leitura: string; texto: string | null; storage_path: string; message_id: string | null } | null;
-    if (antigo && (!antigo.message_id || antigo.message_id === msg.message_id)) {
+    // 08/12/2026: leitura que falhou no storage (nome com acento, Content-Type inválido) é refeita.
+    if (antigo && !/^erro storage/.test(antigo.leitura) && (!antigo.message_id || antigo.message_id === msg.message_id)) {
       if (eventoId) await db.from("email_anexos").update({ evento_id: eventoId }).eq("id", antigo.id);
       out.push({ indice: a.indice, nome: a.nome, tipo: a.tipo, tamanho: a.tamanho, leitura: antigo.leitura, texto: antigo.texto, storage_path: antigo.storage_path });
       continue;
@@ -97,17 +98,20 @@ export async function guardarAnexos(
       out.push({ indice: a.indice, nome: a.nome, tipo: a.tipo, tamanho: a.tamanho, leitura: "grande (não baixado)", texto: null, storage_path: null });
       continue;
     }
-    const storage_path = `${tenantId}/${pastaN}-${uid}/${a.indice}-${a.nome}`;
-    const up = await db.storage.from(BUCKET_ANEXOS).upload(storage_path, a.conteudo, { contentType: a.tipo, upsert: true });
-    const { leitura, texto } = await extrairTexto(a.nome, a.tipo, a.conteudo);
+    // Chave do storage só aceita ASCII; e alguns remetentes mandam o nome do arquivo no lugar do Content-Type.
+    const nomeChave = a.nome.normalize("NFD").replace(/[̀-ͯ]/g, "").replace(/[^\w.\- ]+/g, "_");
+    const tipo = tipoValido(a.tipo, a.nome);
+    const storage_path = `${tenantId}/${pastaN}-${uid}/${a.indice}-${nomeChave}`;
+    const up = await db.storage.from(BUCKET_ANEXOS).upload(storage_path, a.conteudo, { contentType: tipo, upsert: true });
+    const { leitura, texto } = await extrairTexto(a.nome, tipo, a.conteudo);
     const linha = {
       tenant_id: tenantId, pasta: pastaN, uid, indice: a.indice, message_id: msg.message_id, assunto: msg.assunto, remetente: msg.remetente,
-      nome: a.nome, tipo: a.tipo, tamanho: a.tamanho, storage_path, texto,
+      nome: a.nome, tipo, tamanho: a.tamanho, storage_path, texto,
       leitura: up.error ? `erro storage: ${up.error.message}`.slice(0, 200) : leitura,
       evento_id: eventoId,
     };
     await db.from("email_anexos").upsert(linha, { onConflict: "tenant_id,pasta,uid,indice" });
-    out.push({ indice: a.indice, nome: a.nome, tipo: a.tipo, tamanho: a.tamanho, leitura: linha.leitura, texto, storage_path });
+    out.push({ indice: a.indice, nome: a.nome, tipo, tamanho: a.tamanho, leitura: linha.leitura, texto, storage_path });
   }
   return { assunto: msg.assunto, remetente: msg.remetente, anexos: out };
 }
@@ -121,4 +125,25 @@ export function formatarAnexos(pasta: string, uid: number, r: { assunto: string 
     if (a.texto) partes.push(a.texto);
   }
   return partes.join("\n");
+}
+
+const TIPOS_POR_EXTENSAO: Record<string, string> = {
+  pdf: "application/pdf",
+  xml: "application/xml",
+  csv: "text/csv",
+  txt: "text/plain",
+  json: "application/json",
+  xls: "application/vnd.ms-excel",
+  xlsx: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+  ofx: "application/x-ofx",
+  png: "image/png",
+  jpg: "image/jpeg",
+  jpeg: "image/jpeg",
+};
+
+/** Content-Type válido (tipo/subtipo); senão deduz pela extensão. */
+function tipoValido(tipo: string, nome: string): string {
+  if (/^[\w.+-]+\/[\w.+-]+$/.test(tipo.trim())) return tipo.trim().toLowerCase();
+  const ext = nome.split(".").pop()?.toLowerCase() ?? "";
+  return TIPOS_POR_EXTENSAO[ext] ?? "application/octet-stream";
 }
