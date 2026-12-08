@@ -47,11 +47,11 @@ const recusa = async (db: Parameters<typeof writeAuditLog>[0], tenantId: string,
 };
 
 async function postHandler(request: NextRequest) {
-  const auth = await authenticateAgent(request, "whatsapp.enviar");
+  const auth = await authenticateAgent(request, "whatsapp.enviar", { aceitarSessaoAdmin: true });
   if (!auth.ok) return auth.response;
   const { db, tenantId } = auth;
   const agentId = auth.agent?.id ?? null;
-  const roboSlug = auth.agent?.slug ?? "hd_central";
+  const roboSlug = auth.via === "sessao_admin" ? "sessao_admin" : (auth.agent?.slug ?? "hd_central");
 
   let b: Record<string, unknown>;
   try {
