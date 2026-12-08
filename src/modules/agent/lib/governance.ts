@@ -39,7 +39,7 @@ const AGENT_COLUMNS =
   "id, tenant_id, slug, name, role, window_start, window_end, max_actions_per_hour, status, last_seen_at, token_rotated_at";
 
 export type AgentAuth =
-  | { ok: true; tenantId: string; agent: AgentRow | null; via: "token" | "chave_legada"; db: UntypedAdmin }
+  | { ok: true; tenantId: string; agent: AgentRow | null; via: "token" | "chave_legada" | "sessao_admin"; db: UntypedAdmin }
   | { ok: false; response: NextResponse };
 
 export function hashToken(token: string): string {
@@ -242,11 +242,21 @@ async function enforceAgentRules(
 export async function authenticateAgent(
   request: NextRequest,
   action: string,
-  opts: { skipWindow?: boolean; skipRateLimit?: boolean } = {}
+  opts: { skipWindow?: boolean; skipRateLimit?: boolean; aceitarSessaoAdmin?: boolean } = {}
 ): Promise<AgentAuth> {
   const db = asUntypedAdmin(createSupabaseAdminClient());
   const sent = bearer(request);
-  if (!sent) return { ok: false, response: apiError("Não autorizado", 401) };
+  if (!sent) {
+    // Sessão de administrador no navegador (o Helder, ou o Claude na sessão dele): só nas rotas que pedirem.
+    if (opts.aceitarSessaoAdmin) {
+      const { getCurrentTenantId, isCurrentUserTenantAdmin } = await import("@/modules/core/lib/tenant");
+      if (await isCurrentUserTenantAdmin()) {
+        const tenantId = await getCurrentTenantId();
+        if (tenantId) return { ok: true, tenantId, agent: null, via: "sessao_admin", db };
+      }
+    }
+    return { ok: false, response: apiError("Não autorizado", 401) };
+  }
 
   // 1. Token próprio do robô
   if (sent.startsWith(TOKEN_PREFIX)) {

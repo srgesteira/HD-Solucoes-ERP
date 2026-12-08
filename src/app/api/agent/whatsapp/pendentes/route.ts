@@ -29,7 +29,7 @@ type Msg = {
 };
 
 export async function GET(request: NextRequest) {
-  const auth = await authenticateAgent(request, "whatsapp.pendentes", { skipWindow: true, skipRateLimit: true });
+  const auth = await authenticateAgent(request, "whatsapp.pendentes", { skipWindow: true, skipRateLimit: true, aceitarSessaoAdmin: true });
   if (!auth.ok) return auth.response;
   const desde = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000).toISOString();
   const { data, error } = await auth.db
