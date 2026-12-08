@@ -11,6 +11,7 @@ import {
 import { todayIsoSaoPaulo } from "@/shared/utils/date";
 import { lerFeriados } from "@/modules/agent/lib/feriados";
 import { criarCalendario } from "@/modules/agent/lib/relogio";
+import { exigirAprovacao } from "@/modules/agent/lib/approvals";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
@@ -32,6 +33,15 @@ export const runtime = "nodejs";
  *   → só dá baixa quando existe UM único título em aberto com o mesmo valor
  *     (diferença < R$ 0,01) e vencimento entre 10 dias antes e 5 dias depois da data.
  *   → devolve { baixados, sem_par, ambiguos }. Nada é criado; o que não bate fica para o Claude.
+ *
+ * POST { acao: "lancar_pagar", fornecedor_cnpj?, fornecedor_nome?, descricao, valor, vencimento: "AAAA-MM-DD",
+ *        linha_digitavel?, documento?, categoria?, origem?, dry_run?, aprovacao_id? }   (Helder, 08/12/2026)
+ *   → boleto/fatura que chegou por e-mail vira conta a pagar REAL (não paga nada).
+ *   → fornecedor tem que estar cadastrado (CNPJ ou nome); desconhecido ou CNPJ diferente → 409, fica com o Helder.
+ *   → linha digitável (47 dígitos) é conferida: valor e vencimento embutidos têm que bater, senão 409.
+ *   → mesma conta (fornecedor + vencimento + valor) já lançada → { ja_existe }, nada é criado.
+ *   → fornecedor com histórico de contas: lança direto (matriz: financeiro.lancar_previsao, baixo).
+ *     Primeira conta do fornecedor: passa por /aprovacoes (financeiro.lancar_pagar_novo, alto).
  */
 
 type Admin = ReturnType<typeof createSupabaseAdminClient>;
@@ -139,6 +149,132 @@ async function receberVencidas(admin: Admin, tenant: string) {
 
 type Linha = { data: string; valor: number; descricao?: string };
 
+/**
+ * Linha digitável de boleto bancário (47 dígitos): campo 5 = fator de vencimento (4) + valor (10).
+ * Fator: ciclo novo da FEBRABAN, 1000 = 22/02/2025 (vale até 2049). Fator 0 = sem vencimento.
+ */
+function lerLinhaDigitavel(linha: string): { valor: number; vencimento: string | null } | null {
+  const d = linha.replace(/\D/g, "");
+  if (d.length !== 47) return null;
+  const fator = Number(d.slice(33, 37));
+  const valor = Number(d.slice(37, 47)) / 100;
+  const vencimento =
+    fator >= 1000 ? new Date(Date.UTC(2025, 1, 22) + (fator - 1000) * 86_400_000).toISOString().slice(0, 10) : null;
+  return { valor, vencimento };
+}
+
+const soDigitos = (s: unknown) => String(s ?? "").replace(/\D/g, "");
+
+async function lancarPagar(request: NextRequest, admin: Admin, tenant: string, b: Record<string, unknown>) {
+  const db = asUntypedAdmin(admin);
+  const valor = money(b.valor);
+  const venc = String(b.vencimento ?? "").trim();
+  const descricao = String(b.descricao ?? "").trim().slice(0, 500);
+  if (!(valor > 0)) return apiError("Informe valor (> 0).", 400);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(venc)) return apiError("Informe vencimento: AAAA-MM-DD.", 400);
+  if (!descricao) return apiError("Informe descricao.", 400);
+
+  // 1) Conferência da linha digitável (protege contra boleto adulterado ou leitura errada do PDF).
+  const linha = String(b.linha_digitavel ?? "").trim();
+  if (linha) {
+    const l = lerLinhaDigitavel(linha);
+    if (!l) return apiError("linha_digitavel inválida (boleto bancário tem 47 dígitos).", 400);
+    if (l.valor > 0 && Math.abs(l.valor - valor) >= 0.01)
+      return apiError(`Valor do boleto (R$ ${l.valor.toFixed(2)}) não bate com o informado (R$ ${valor.toFixed(2)}). Não lancei.`, 409);
+    if (l.vencimento && l.vencimento !== venc)
+      return apiError(`Vencimento do boleto (${l.vencimento}) não bate com o informado (${venc}). Não lancei.`, 409);
+  }
+
+  // 2) Fornecedor: só cadastrado. Desconhecido ou CNPJ divergente → Helder (pode ser boleto falso).
+  const cnpj = soDigitos(b.fornecedor_cnpj);
+  const nome = String(b.fornecedor_nome ?? "").trim().slice(0, 120);
+  if (!cnpj && !nome) return apiError("Informe fornecedor_cnpj ou fornecedor_nome.", 400);
+  const { data: fs, error: ef } = await db.from("suppliers").select("id, name, document").eq("tenant_id", tenant).eq("is_active", true);
+  if (ef) return apiError(ef.message, 500);
+  const lista = (fs ?? []) as Array<{ id: string; name: string; document: string | null }>;
+  const norm = (s: string) => s.normalize("NFD").replace(/[̀-ͯ]/g, "").toUpperCase().replace(/[^A-Z0-9]+/g, " ").trim();
+  let forn = cnpj ? lista.find((f) => soDigitos(f.document) === cnpj) : undefined;
+  if (!forn && nome) {
+    const n = norm(nome);
+    forn = lista.find((f) => norm(f.name) === n) ?? lista.find((f) => norm(f.name).startsWith(n) || n.startsWith(norm(f.name)));
+  }
+  if (!forn)
+    return apiError(`Fornecedor ${nome || cnpj} não está cadastrado. Não lancei — o Helder confere se o boleto é legítimo e cadastra.`, 409, { fornecedor_desconhecido: true });
+  if (cnpj && soDigitos(forn.document) && soDigitos(forn.document) !== cnpj)
+    return apiError(`CNPJ do boleto (${cnpj}) é diferente do cadastro de ${forn.name}. Não lancei.`, 409, { cnpj_divergente: true });
+
+  // 3) Duplicado: mesmo fornecedor + vencimento + valor.
+  const { data: dups } = await db
+    .from("accounts_payable")
+    .select("id, description, due_date, original_amount, current_amount, status")
+    .eq("tenant_id", tenant)
+    .eq("supplier_id", forn.id)
+    .eq("due_date", venc)
+    .neq("status", "cancelled");
+  const igual = ((dups ?? []) as Array<{ original_amount: number; current_amount: number }>).find(
+    (d) => Math.abs(Number(d.original_amount) - valor) < 0.01 || Math.abs(Number(d.current_amount) - valor) < 0.01
+  );
+  if (igual) return apiOk({ ja_existe: true, conta: igual });
+
+  // 4) Categoria: a informada, senão a última usada para o fornecedor.
+  const { data: ult } = await db
+    .from("accounts_payable")
+    .select("category")
+    .eq("tenant_id", tenant)
+    .eq("supplier_id", forn.id)
+    .order("created_at", { ascending: false })
+    .limit(1);
+  const anterior = ((ult ?? []) as Array<{ category: string | null }>)[0];
+  const categoria = String(b.categoria ?? "").trim().slice(0, 200) || anterior?.category || "Despesas administrativas";
+
+  const hoje = todayIsoSaoPaulo();
+  const documento = String(b.documento ?? "").trim().slice(0, 120);
+  const origem = String(b.origem ?? "").trim().slice(0, 200);
+  const notes = [
+    `Lançado pelo robô Financeiro em ${hoje}.`,
+    documento ? `Documento: ${documento}` : "",
+    linha ? `Linha digitável: ${linha}` : "",
+    origem ? `Origem: ${origem}` : "",
+  ]
+    .filter(Boolean)
+    .join("\n");
+  const conta = { fornecedor: forn.name, descricao, categoria, valor, vencimento: venc, fornecedor_novo: !anterior };
+
+  if (b.dry_run === true) return apiOk({ dry_run: true, lancaria: conta, notes });
+
+  // 5) Primeira conta do fornecedor → OK do Helder pela fila.
+  if (!anterior) {
+    const aprov = await exigirAprovacao(request, tenant, "financeiro", b.aprovacao_id, {
+      acao: "financeiro.lancar_pagar_novo",
+      chave: `pagar:${forn.id}:${venc}:${valor.toFixed(2)}`,
+      resumo: `Conta a pagar (1ª deste fornecedor) — ${forn.name} · R$ ${valor.toFixed(2)} · vence ${venc} · ${descricao}`.slice(0, 300),
+      dados: { ...conta, documento, origem },
+      origem: origem || null,
+    });
+    if (!aprov.ok) return aprov.response;
+  }
+
+  const { data, error } = await admin
+    .from("accounts_payable")
+    .insert({
+      tenant_id: tenant,
+      description: descricao,
+      category: categoria,
+      supplier_id: forn.id,
+      original_amount: valor,
+      current_amount: valor,
+      due_date: venc,
+      notes,
+      status: "pending",
+      source_kind: "manual",
+      amount_locked: false,
+    })
+    .select("id, description, category, due_date, original_amount, status")
+    .single();
+  if (error) return apiError("Erro ao lançar: " + error.message, 500);
+  return apiOk({ lancado: true, conta: data, fornecedor: forn.name }, 201);
+}
+
 async function postHandler(request: NextRequest) {
   const admin = createSupabaseAdminClient();
   const tenant = await resolveTenant(request, admin);
@@ -184,7 +320,9 @@ async function postHandler(request: NextRequest) {
     return apiOk({ pv: so.order_number, parcelas: (recs ?? []).length, nota: linha });
   }
 
-  if (body.acao !== "conciliar") return apiError("acao inválida (use conciliar ou boleto)", 400);
+  if (body.acao === "lancar_pagar") return lancarPagar(request, admin, tenant, body as unknown as Record<string, unknown>);
+
+  if (body.acao !== "conciliar") return apiError("acao inválida (use conciliar, boleto ou lancar_pagar)", 400);
   const linhas = Array.isArray(body.linhas) ? body.linhas : [];
   if (!linhas.length) return apiError("linhas vazias", 400);
   if (linhas.length > 500) return apiError("no máximo 500 linhas por vez", 400);

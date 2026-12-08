@@ -64,6 +64,11 @@ export const MATRIZ_DE_RISCO: Record<string, Regra> = {
   "nfe.enviar": { classe: "alto", descricao: "Enviar NF-e autorizada ao cliente", tipo: "envio_cliente" },
   "compra.pedido": { classe: "alto", descricao: "Pedido de compra", tipo: "compra" },
   "financeiro.gasto_pagamento": { classe: "alto", descricao: "Gasto ou pagamento", tipo: "pagamento" },
+  "financeiro.lancar_pagar_novo": {
+    classe: "alto",
+    descricao: "Financeiro: 1ª conta a pagar de um fornecedor (boleto recebido por e-mail) — Helder confere se é legítimo (08/12/2026)",
+    tipo: "pagamento",
+  },
   "envio.fora_do_padrao": { classe: "alto", descricao: "Envio fora do padrão", tipo: "envio_cliente" },
   "whatsapp.enviar": { classe: "alto", descricao: "WhatsApp a cliente/fornecedor (texto livre ou outro modelo)", tipo: "envio_cliente" },
   "pc.permissao_nova": { classe: "alto", descricao: "Permissão nova no PC", tipo: "permissao_pc" },
