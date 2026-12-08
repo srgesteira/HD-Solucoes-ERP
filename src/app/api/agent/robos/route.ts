@@ -198,8 +198,14 @@ async function lancarPagar(request: NextRequest, admin: Admin, tenant: string, b
     const n = norm(nome);
     forn = lista.find((f) => norm(f.name) === n) ?? lista.find((f) => norm(f.name).startsWith(n) || n.startsWith(norm(f.name)));
   }
-  if (!forn)
-    return apiError(`Fornecedor ${nome || cnpj} não está cadastrado. Não lancei — o Helder confere se o boleto é legítimo e cadastra.`, 409, { fornecedor_desconhecido: true });
+  // Fornecedor desconhecido: com CNPJ + nome vai para /aprovacoes; aprovado, o ERP cadastra e lança.
+  const SEM_ID = "00000000-0000-0000-0000-000000000000";
+  const cadastrarNovo = !forn;
+  if (!forn) {
+    if (cnpj.length !== 14 || !nome)
+      return apiError(`Fornecedor ${nome || cnpj} não está cadastrado. Para cadastrar com OK do Helder, informe fornecedor_cnpj (14 dígitos) e fornecedor_nome.`, 409, { fornecedor_desconhecido: true });
+    forn = { id: SEM_ID, name: nome, document: cnpj };
+  }
   if (cnpj && soDigitos(forn.document) && soDigitos(forn.document) !== cnpj)
     return apiError(`CNPJ do boleto (${cnpj}) é diferente do cadastro de ${forn.name}. Não lancei.`, 409, { cnpj_divergente: true });
 
@@ -238,7 +244,7 @@ async function lancarPagar(request: NextRequest, admin: Admin, tenant: string, b
   ]
     .filter(Boolean)
     .join("\n");
-  const conta = { fornecedor: forn.name, descricao, categoria, valor, vencimento: venc, fornecedor_novo: !anterior };
+  const conta = { fornecedor: forn.name, descricao, categoria, valor, vencimento: venc, fornecedor_novo: !anterior, cadastrar_fornecedor: cadastrarNovo };
 
   if (b.dry_run === true) return apiOk({ dry_run: true, lancaria: conta, notes });
 
@@ -246,12 +252,29 @@ async function lancarPagar(request: NextRequest, admin: Admin, tenant: string, b
   if (!anterior) {
     const aprov = await exigirAprovacao(request, tenant, "financeiro", b.aprovacao_id, {
       acao: "financeiro.lancar_pagar_novo",
-      chave: `pagar:${forn.id}:${venc}:${valor.toFixed(2)}`,
-      resumo: `Conta a pagar (1ª deste fornecedor) — ${forn.name} · R$ ${valor.toFixed(2)} · vence ${venc} · ${descricao}`.slice(0, 300),
+      chave: `pagar:${cadastrarNovo ? `novo:${cnpj}` : forn.id}:${venc}:${valor.toFixed(2)}`,
+      resumo: `Conta a pagar (1ª deste fornecedor${cadastrarNovo ? `, NÃO cadastrado — CNPJ ${cnpj}` : ""}) — ${forn.name} · R$ ${valor.toFixed(2)} · vence ${venc} · ${descricao}`.slice(0, 300),
       dados: { ...conta, documento, origem },
       origem: origem || null,
     });
     if (!aprov.ok) return aprov.response;
+  }
+
+  if (cadastrarNovo) {
+    const doc = cnpj.replace(/^(d{2})(d{3})(d{3})(d{4})(d{2})$/, "$1.$2.$3/$4-$5");
+    const base = norm(nome).replace(/ /g, "-").slice(0, 20) || "FORN";
+    let novoId: string | null = null;
+    for (let i = 0; i < 5 && !novoId; i++) {
+      const { data: novo, error: en } = await db
+        .from("suppliers")
+        .insert({ tenant_id: tenant, code: i ? `${base}-${i + 1}` : base, name: nome, document: doc, is_active: true, notes: `Cadastrado pelo robô Financeiro (boleto aprovado pelo Helder em ${hoje}).` })
+        .select("id")
+        .single();
+      if (novo) novoId = (novo as { id: string }).id;
+      else if (en?.code !== "23505") return apiError("Erro ao cadastrar fornecedor: " + (en?.message ?? ""), 500);
+    }
+    if (!novoId) return apiError("Não consegui gerar código para o fornecedor.", 500);
+    forn = { ...forn, id: novoId };
   }
 
   const { data, error } = await admin
