@@ -1,0 +1,217 @@
+import { NextRequest, NextResponse } from "next/server";
+import { comLogDoRobo } from "@/modules/agent/lib/governance";
+import { createSupabaseAdminClient } from "@/shared/db/supabase/admin";
+import { apiError, apiOk } from "@/modules/core/lib/http";
+import { getCurrentTenantId, isCurrentUserTenantAdmin } from "@/modules/core/lib/tenant";
+import { recordAuditEvent } from "@/modules/core/lib/audit/audit-log";
+import type { Tables } from "@/modules/core/types/database";
+import type { QuotePrintData } from "@/modules/vendas/lib/sales/quote-display";
+import { generateQuotePdfBuffer } from "@/modules/vendas/lib/sales/generate-quote-pdf";
+import { quoteFileName } from "@/modules/vendas/lib/sales/send-quote-email";
+import { sortQuoteItemsByLineNumber } from "@/modules/vendas/lib/sales/quote-items-order";
+import { nextRevisionOnSend } from "@/modules/vendas/lib/sales/quote-revision";
+import {
+  confidentialPricingErrorMessage,
+  findConfidentialPricingText,
+} from "@/modules/vendas/lib/sales/quote-confidential-guard";
+
+export const dynamic = "force-dynamic";
+export const runtime = "nodejs";
+/** Geração de PDF com Chromium headless (cold start ~5–10 s). */
+export const maxDuration = 60;
+
+/**
+ * Orçamento para a HD Central (Claude) — o mesmo PDF do botão "Baixar PDF" e o
+ * "marcar como enviado" de quando a proposta sai pelo e-mail do agente (/api/agent/mail).
+ * Autorização: Bearer AGENT_API_KEY, ou sessão de administrador.
+ *
+ * GET  ?orcamento=584 | ORC-2026-0584 | <uuid>               → resumo (JSON)
+ * GET  ?orcamento=584&formato=pdf                             → PDF do orçamento (application/pdf)
+ * POST { orcamento, acao: "marcar_enviado", para?: [], assunto?, message_id? }
+ *   → rascunho/revisão vira "sent" (send_count/revisão como no envio pela tela);
+ *     já "sent" só soma send_count. Registra quote_marked_sent na auditoria.
+ */
+
+type Admin = ReturnType<typeof createSupabaseAdminClient>;
+
+const QUOTE_DETAIL_SELECT = `
+  *,
+  customer:customers(id, name, document, email, phone, address),
+  items:quote_items(
+    *,
+    product:products!quote_items_product_id_fkey(*)
+  )
+`.trim();
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const SENDABLE_STATUSES = new Set(["draft", "revision", "sent"]);
+
+async function resolveTenant(request: NextRequest, admin: Admin): Promise<string | NextResponse> {
+  const key = (process.env.AGENT_API_KEY ?? "").trim();
+  const sent = (request.headers.get("authorization") ?? "").trim().replace(/^bearer\s+/i, "").trim();
+  if (key && sent && sent === key) {
+    const { data } = await admin.from("tenants").select("id").limit(1);
+    return data?.[0]?.id ?? apiError("Tenant não encontrado", 403);
+  }
+  if (!(await isCurrentUserTenantAdmin())) return apiError("Não autorizado", 401);
+  return (await getCurrentTenantId()) ?? apiError("Tenant não encontrado", 403);
+}
+
+/** "584", "0584", "ORC-2026-0584" ou uuid → id do orçamento (o mais recente com esse número). */
+async function acharOrcamento(
+  admin: Admin,
+  tenantId: string,
+  ref: string
+): Promise<{ id: string } | NextResponse> {
+  const r = ref.trim();
+  if (!r) return apiError("Informe orcamento (número ou id).", 400);
+  if (UUID_RE.test(r)) return { id: r };
+  const m = r.match(/(\d+)\s*$/);
+  if (!m) return apiError(`Orçamento inválido: ${r}`, 400);
+  const num = String(Number(m[1])).padStart(4, "0");
+  const full = /^ORC-\d{4}-\d+$/i.test(r) ? r.toUpperCase() : null;
+  let q = admin
+    .from("quotes")
+    .select("id, quote_number, created_at")
+    .eq("tenant_id", tenantId)
+    .order("created_at", { ascending: false })
+    .limit(5);
+  q = full ? q.eq("quote_number", full) : q.like("quote_number", `%-${num}`);
+  const { data, error } = await q;
+  if (error) return apiError("Erro ao buscar orçamento: " + error.message, 500);
+  const row = (data ?? [])[0] as { id: string } | undefined;
+  if (!row) return apiError(`Orçamento ${r} não encontrado`, 404);
+  return { id: row.id };
+}
+
+async function carregar(admin: Admin, tenantId: string, id: string) {
+  const { data, error } = await admin
+    .from("quotes")
+    .select(QUOTE_DETAIL_SELECT)
+    .eq("id", id)
+    .eq("tenant_id", tenantId)
+    .maybeSingle();
+  if (error) return apiError("Erro ao buscar orçamento: " + error.message, 500);
+  if (!data) return apiError("Orçamento não encontrado", 404);
+  const row = data as unknown as Record<string, unknown> & { items?: unknown };
+  return {
+    ...row,
+    items: Array.isArray(row.items)
+      ? sortQuoteItemsByLineNumber(
+          row.items as Array<{ line_number?: number | null; created_at?: string | null; id?: string | null }>
+        )
+      : row.items,
+  } as unknown as QuotePrintData & {
+    id: string;
+    quote_number?: string | null;
+    status?: string | null;
+    send_count?: number | null;
+    revision_number?: number | null;
+    total?: number | null;
+    client_name?: string | null;
+  };
+}
+
+async function getHandler(request: NextRequest) {
+  const admin = createSupabaseAdminClient();
+  const tenant = await resolveTenant(request, admin);
+  if (typeof tenant !== "string") return tenant;
+  const sp = request.nextUrl.searchParams;
+  const achado = await acharOrcamento(admin, tenant, sp.get("orcamento") ?? sp.get("id") ?? "");
+  if (achado instanceof NextResponse) return achado;
+  const quote = await carregar(admin, tenant, achado.id);
+  if (quote instanceof NextResponse) return quote;
+
+  if ((sp.get("formato") ?? "").toLowerCase() !== "pdf") {
+    return apiOk({
+      id: quote.id,
+      numero: quote.quote_number ?? null,
+      cliente: quote.client_name ?? null,
+      status: quote.status ?? null,
+      total: quote.total ?? null,
+      envios: quote.send_count ?? 0,
+      revisao: quote.revision_number ?? 0,
+      arquivo: quoteFileName(quote),
+    });
+  }
+
+  const hits = findConfidentialPricingText(quote);
+  if (hits.length) return apiError(confidentialPricingErrorMessage(hits), 422);
+  const { data: company } = await admin
+    .from("company_settings")
+    .select("*")
+    .eq("tenant_id", tenant)
+    .maybeSingle();
+  try {
+    const buffer = await generateQuotePdfBuffer(quote, (company as Tables<"company_settings"> | null) ?? null);
+    return new NextResponse(new Uint8Array(buffer), {
+      status: 200,
+      headers: {
+        "Content-Type": "application/pdf",
+        "Content-Disposition": `attachment; filename="${encodeURIComponent(quoteFileName(quote))}"`,
+        "Cache-Control": "no-store",
+      },
+    });
+  } catch (err) {
+    return apiError(err instanceof Error ? err.message : "Erro ao gerar PDF", 500);
+  }
+}
+
+async function postHandler(request: NextRequest) {
+  const admin = createSupabaseAdminClient();
+  const tenant = await resolveTenant(request, admin);
+  if (typeof tenant !== "string") return tenant;
+  const b = (await request.json().catch(() => ({}))) as Record<string, unknown>;
+  if (String(b.acao ?? "") !== "marcar_enviado") return apiError('acao deve ser "marcar_enviado".', 400);
+  const achado = await acharOrcamento(admin, tenant, String(b.orcamento ?? b.id ?? ""));
+  if (achado instanceof NextResponse) return achado;
+  const quote = await carregar(admin, tenant, achado.id);
+  if (quote instanceof NextResponse) return quote;
+
+  const status = quote.status ?? "";
+  if (!SENDABLE_STATUSES.has(status)) {
+    return apiError(`Orçamento em "${status}": só rascunho, revisão ou já enviado podem ser marcados como enviados.`, 409);
+  }
+  const envios = Math.max(0, Math.trunc(Number(quote.send_count ?? 0) || 0));
+  const next =
+    status === "sent"
+      ? { status: "sent", send_count: envios + 1, revision_number: Math.max(0, Math.trunc(Number(quote.revision_number ?? 0) || 0)) }
+      : (() => {
+          const n = nextRevisionOnSend({ sendCount: quote.send_count, revisionNumber: quote.revision_number });
+          return { status: "sent", send_count: n.send_count, revision_number: n.revision_number };
+        })();
+  const { error } = await admin.from("quotes").update(next).eq("id", quote.id).eq("tenant_id", tenant);
+  if (error) return apiError("Erro ao atualizar o orçamento: " + error.message, 500);
+
+  const para = (Array.isArray(b.para) ? b.para : b.para ? [b.para] : []).map((x) => String(x)).slice(0, 10);
+  await recordAuditEvent(admin, {
+    tenantId: tenant,
+    actorId: null,
+    actorEmail: "hd-central (robô)",
+    table: "quotes",
+    recordId: quote.id,
+    eventKind: "quote_marked_sent",
+    payload: {
+      via: "agent_mail",
+      sent_at: new Date().toISOString(),
+      to: para,
+      subject: b.assunto ? String(b.assunto).slice(0, 500) : null,
+      message_id: b.message_id ? String(b.message_id).slice(0, 300) : null,
+      antes: status,
+      send_count: next.send_count,
+      revision_number: next.revision_number,
+    },
+  });
+
+  return apiOk({
+    id: quote.id,
+    numero: quote.quote_number ?? null,
+    status_antes: status,
+    status: next.status,
+    envios: next.send_count,
+    revisao: next.revision_number,
+  });
+}
+
+export const GET = comLogDoRobo("orcamento", "hd_central", getHandler);
+export const POST = comLogDoRobo("orcamento", "hd_central", postHandler);
