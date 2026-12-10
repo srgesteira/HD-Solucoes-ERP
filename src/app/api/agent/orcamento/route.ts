@@ -4,6 +4,7 @@ import { createSupabaseAdminClient } from "@/shared/db/supabase/admin";
 import { apiError, apiOk } from "@/modules/core/lib/http";
 import { getCurrentTenantId, isCurrentUserTenantAdmin } from "@/modules/core/lib/tenant";
 import { recordAuditEvent } from "@/modules/core/lib/audit/audit-log";
+import { criarProdutoAcabado } from "@/modules/agent/lib/produto-criar";
 import type { Tables } from "@/modules/core/types/database";
 import type { QuotePrintData } from "@/modules/vendas/lib/sales/quote-display";
 import { generateQuotePdfBuffer } from "@/modules/vendas/lib/sales/generate-quote-pdf";
@@ -41,6 +42,11 @@ export const maxDuration = 60;
  *        valor_frete?, email_cliente? }                       → rascunho (mesma lógica da tela) { id, numero, total }
  *      Só preço de venda: campos de custo/fator/markup são recusados (400) e texto que cite
  *      fator/custo/margem nas observações ou descrições é recusado (422).
+ * POST { acao: "criar_produto", nome, familia_de?: "HD1-L1I00-001", codigo?, unidade?: "PC",
+ *        descricao_tecnica?, descricao?, ncm? }
+ *     → 201 { id, codigo, nome, criado: true } — produto ACABADO com a classificação de familia_de;
+ *     código = próximo NNN da classificação (gatilho da tela). Mesmo nome exato → 200 criado:false.
+ *     Custo, preço, fator, markup e margem → 400.
  * POST { orcamento, acao: "editar", itens?, observacoes? }    → substitui itens/observações (rascunho/revisão)
  * POST { orcamento, acao: "marcar_enviado", para?: [], assunto?, message_id? }
  *   → rascunho/revisão vira "sent" (send_count/revisão como no envio pela tela);
@@ -185,8 +191,24 @@ async function postHandler(request: NextRequest) {
   if (typeof tenant !== "string") return tenant;
   const b = (await request.json().catch(() => ({}))) as Record<string, unknown>;
   const acao = String(b.acao ?? "");
-  if (!["marcar_enviado", "criar", "editar"].includes(acao)) {
-    return apiError('acao deve ser "criar", "editar" ou "marcar_enviado".', 400);
+  if (!["marcar_enviado", "criar", "editar", "criar_produto"].includes(acao)) {
+    return apiError('acao deve ser "criar", "editar", "marcar_enviado" ou "criar_produto".', 400);
+  }
+  if (acao === "criar_produto") {
+    const r = await criarProdutoAcabado(admin, tenant, b);
+    if (ehErro(r)) return apiError(r.erro, r.status);
+    if (r.criado) {
+      await recordAuditEvent(admin, {
+        tenantId: tenant,
+        actorId: null,
+        actorEmail: "hd-central (robô)",
+        table: "products",
+        recordId: r.id,
+        eventKind: "product_created_by_agent",
+        payload: { codigo: r.codigo, nome: r.nome, familia_de: b.familia_de ?? null },
+      });
+    }
+    return apiOk(r, r.criado ? 201 : 200);
   }
   if (acao === "criar") {
     const r = await criarOrcamento(admin, tenant, b);
