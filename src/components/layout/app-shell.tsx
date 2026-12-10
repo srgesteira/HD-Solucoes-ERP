@@ -337,6 +337,12 @@ const MENU_STRUCTURE: NavEntry[] = [
         module: "finance",
       },
       {
+        title: "Notas fiscais",
+        href: "/faturamento/notas",
+        icon: Receipt,
+        module: "finance",
+      },
+      {
         title: "Dashboard",
         href: "/finance/dashboard",
         icon: LayoutDashboard,
