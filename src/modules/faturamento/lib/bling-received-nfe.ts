@@ -17,6 +17,7 @@ import type { SupabaseClient } from "@supabase/supabase-js";
 import type { Database } from "@/modules/core/types/database";
 import { asUntypedAdmin } from "@/shared/db/supabase/untyped-tables";
 import { blingGet, blingFetchText } from "@/modules/fiscal/lib/bling/bling-client";
+import { registerPurchaseOrderInvoice } from "@/modules/compras/lib/purchasing/purchase-payables";
 import { findSupplierByDocument } from "@/modules/compras/lib/purchasing/purchase-invoice-reconcile";
 
 type Admin = SupabaseClient<Database>;
@@ -48,7 +49,7 @@ export type BlingInboxMeta = {
   link_danfe: string | null;
   parcelas: Array<{ data: string; valor: number }>;
   supplier_id: string | null;
-  suggested_po: { id: string; po_number: string } | null;
+  suggested_po: { id: string; po_number: string; status?: string; nf_status?: string | null } | null;
   /** IDs de contas a pagar criadas a partir desta NF (quando não há PC). */
   payable_ids: string[];
   payables_note: string;
@@ -61,6 +62,8 @@ export type BlingReceivedSyncResult = {
   updated: number;
   skipped_own: number;
   payables_created: number;
+  /** NF lançadas automaticamente em PC "recebido – aguardando NF". */
+  po_invoices_registered?: number;
   errors: string[];
 };
 
@@ -95,38 +98,93 @@ async function listBlingEntradaSince(
   return out;
 }
 
+type SuggestedPo = { id: string; po_number: string; status: string; nf_status: string | null };
+
+/**
+ * PC desta NF. Considera também PC "recebido – aguardando NF" (o caso mais comum:
+ * material chega antes da nota). Ignora PC cuja NF já foi lançada.
+ * Sem fornecedor identificado pelo CNPJ (cadastro sem CNPJ), tenta pelo valor exato.
+ */
 async function suggestOpenPurchaseOrder(
   admin: Admin,
   tenantId: string,
-  supplierId: string,
-  total: number | null
-): Promise<{ id: string; po_number: string } | null> {
-  const { data, error } = await admin
+  supplierId: string | null,
+  total: number | null,
+  issueDate: string | null
+): Promise<SuggestedPo | null> {
+  let q = admin
     .from("purchase_orders")
-    .select("id, po_number, total, status, order_date")
+    .select("id, po_number, total, status, order_date, nf_status" as "id")
     .eq("tenant_id", tenantId)
-    .eq("supplier_id", supplierId)
-    .in("status", ["sent", "confirmed", "partial"])
+    .eq("is_suggestion", false)
+    .in("status", ["sent", "confirmed", "partial", "received"])
     .order("order_date", { ascending: false })
-    .limit(20);
-  if (error || !data?.length) return null;
-  if (data.length === 1 || total == null) {
-    return { id: data[0].id, po_number: data[0].po_number };
+    .limit(40);
+  if (supplierId) {
+    q = q.eq("supplier_id", supplierId);
+  } else {
+    if (total == null) return null;
+    if (issueDate) {
+      const from = ymd(new Date(Date.parse(issueDate) - 60 * 86_400_000));
+      q = q.gte("order_date", from);
+    }
   }
+  const { data, error } = await q;
+  if (error || !data?.length) return null;
+  const rows = (data as unknown as Array<{
+    id: string; po_number: string; total: number | null; status: string; nf_status: string | null;
+  }>).filter((po) => po.nf_status !== "lancada");
+  if (!rows.length) return null;
+
+  const pick = (po: (typeof rows)[number]): SuggestedPo => ({
+    id: po.id, po_number: po.po_number, status: po.status, nf_status: po.nf_status,
+  });
+
+  if (!supplierId) {
+    // Sem fornecedor: só aceita valor exato e único.
+    const exact = rows.filter((po) => Math.abs(Number(po.total ?? 0) - (total as number)) <= 0.05);
+    return exact.length === 1 ? pick(exact[0]) : null;
+  }
+  if (rows.length === 1 || total == null) return pick(rows[0]);
   // Mais próximo do valor da NF (tolerância 15% — frete/IPI mudam o total).
-  let best: (typeof data)[number] | null = null;
+  let best: (typeof rows)[number] | null = null;
   let bestDiff = Infinity;
-  for (const po of data) {
+  for (const po of rows) {
     const diff = Math.abs(Number(po.total ?? 0) - total);
     if (diff < bestDiff) {
       best = po;
       bestDiff = diff;
     }
   }
-  if (best && bestDiff <= Math.max(total * 0.15, 50)) {
-    return { id: best.id, po_number: best.po_number };
-  }
+  if (best && bestDiff <= Math.max(total * 0.15, 50)) return pick(best);
   return null;
+}
+
+/** Já existe conta (não cancelada) com o mesmo valor perto da data? Evita duplicar Pix/extrato já lançado. */
+async function findSimilarPayable(
+  admin: Admin,
+  tenantId: string,
+  supplierId: string | null,
+  total: number | null,
+  issueDate: string | null
+): Promise<{ id: string; description: string } | null> {
+  if (total == null || !issueDate) return null;
+  const from = ymd(new Date(Date.parse(issueDate) - 45 * 86_400_000));
+  const to = ymd(new Date(Date.parse(issueDate) + 90 * 86_400_000));
+  let q = admin
+    .from("accounts_payable")
+    .select("id, description, original_amount, supplier_id")
+    .eq("tenant_id", tenantId)
+    .neq("status", "cancelled")
+    .gte("due_date", from)
+    .lte("due_date", to)
+    .gte("original_amount", total - 0.01)
+    .lte("original_amount", total + 0.01)
+    .limit(5);
+  if (supplierId) q = q.eq("supplier_id", supplierId);
+  const { data } = await q;
+  const hit = (data ?? [])[0] as { id: string; description: string } | undefined;
+  return hit ? { id: hit.id, description: hit.description } : null;
 }
 
 async function poHasPayables(
@@ -221,9 +279,29 @@ export async function syncInboundNfeInboxFromBling(
 
       const { supplier } = await findSupplierByDocument(admin, tenantId, issuerDoc);
       const supplierId = supplier?.id ?? null;
-      const suggestedPo = supplierId
-        ? await suggestOpenPurchaseOrder(admin, tenantId, supplierId, total)
-        : null;
+      const suggestedPo = await suggestOpenPurchaseOrder(
+        admin,
+        tenantId,
+        supplierId,
+        total,
+        issueDate
+      );
+
+      // PC recebido aguardando a nota: lança a NF no PC (previsão vira conta real).
+      let poInvoiceNote = "";
+      if (suggestedPo && suggestedPo.status === "received" && suggestedPo.nf_status !== "lancada" && issueDate) {
+        try {
+          await registerPurchaseOrderInvoice(admin, tenantId, suggestedPo.id, {
+            nf_numero: String(nf.numero ?? key.slice(25, 34)).replace(/^0+/, "") || String(nf.numero ?? ""),
+            nf_data: issueDate,
+            nf_valor: total,
+          });
+          poInvoiceNote = `NF lançada no PC ${suggestedPo.po_number}`;
+          result.po_invoices_registered = (result.po_invoices_registered ?? 0) + 1;
+        } catch (e) {
+          poInvoiceNote = `Falha ao lançar NF no PC ${suggestedPo.po_number}: ${e instanceof Error ? e.message : String(e)}`;
+        }
+      }
 
       // Contas a pagar: só quando não existe PC com parcelas (evita duplicar a previsão do PC).
       let payableIds = prevMeta?.payable_ids ?? [];
@@ -232,8 +310,13 @@ export async function syncInboundNfeInboxFromBling(
         const poCovers = suggestedPo
           ? await poHasPayables(admin, tenantId, suggestedPo.id)
           : false;
+        const similar = poCovers
+          ? null
+          : await findSimilarPayable(admin, tenantId, supplierId, total, issueDate);
         if (poCovers) {
-          payablesNote = `PC ${suggestedPo!.po_number} já tem parcelas — conferir vencimento com a NF`;
+          payablesNote = poInvoiceNote || `PC ${suggestedPo!.po_number} já tem parcelas — conferir vencimento com a NF`;
+        } else if (similar) {
+          payablesNote = `Já existe conta com o mesmo valor ("${similar.description}") — não duplicada`;
         } else if (!parcelas.length) {
           payablesNote = "NF sem parcelas no Bling — lançar manualmente";
         } else {
@@ -289,6 +372,7 @@ export async function syncInboundNfeInboxFromBling(
           issuer_document: issuerDoc,
           issue_date: issueDate,
           total_amount: total,
+          purchase_order_id: suggestedPo?.id ?? null,
           xml_content: xml ?? (existing as { xml_content?: string } | null)?.xml_content ?? null,
           json_payload: meta,
           updated_at: new Date().toISOString(),
