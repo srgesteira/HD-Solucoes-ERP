@@ -343,21 +343,22 @@ export async function calculateNeededMaterials(
 
   const needs = new Map<string, number>();
   const graph = await loadBomGraph(admin, tenantId);
+  /** Estoque livre de semi-elaborados — usado antes de abrir em matéria-prima. */
+  const semiStock = new Map<string, number>();
   for (const it of items ?? []) {
     const pid = it.product_id;
     if (!pid) continue;
     const qty = Number(it.quantity ?? 0);
     if (!Number.isFinite(qty) || qty <= 0) continue;
-    await collectMaterialNeeds(
+    const part = await calculateNeededMaterialsWithSemiStock(
       admin,
       tenantId,
       pid,
       qty,
-      needs,
-      new Set(),
-      new Map(),
-      graph
+      graph,
+      semiStock
     );
+    for (const g of part) needs.set(g.product_id, round4((needs.get(g.product_id) ?? 0) + g.gross_qty));
   }
 
   return [...needs.entries()].map(([product_id, gross_qty]) => ({
@@ -1102,6 +1103,17 @@ export async function processMrpForSalesOrder(
       .eq("sales_order_id", salesOrderId)
       .eq("status", "pending");
     if (clearPickErr) throw new Error(clearPickErr.message);
+
+    // Requisições em rascunho (sem PC) deste PV são refeitas do zero nesta rodada —
+    // as que deixaram de ser necessárias (ex.: estoque de semi-elaborado) não ficam penduradas.
+    const { error: clearReqErr } = await admin
+      .from("purchase_order_items")
+      .delete()
+      .eq("tenant_id", tenantId)
+      .in("sales_order_item_id", draftScopeSalesOrderItemIds)
+      .is("purchase_order_id", null)
+      .eq("status", "draft");
+    if (clearReqErr) throw new Error(clearReqErr.message);
   }
 
   for (const row of lineRows) {
