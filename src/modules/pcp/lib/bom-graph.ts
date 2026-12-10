@@ -101,3 +101,66 @@ export function grossNeedsFromGraph(
   explodeMaterialNeedsFromGraph(graph, productId, qty, needs, new Set());
   return needs;
 }
+
+/**
+ * Explosão com estoque de semi-elaborado (10/12/2026).
+ * Componente intermediário (tem BOM, não é a raiz) com estoque livre é consumido
+ * primeiro: a parte coberta entra como necessidade do próprio semi-elaborado (que o
+ * estoque atende) e só o restante desce para os componentes dele.
+ * `semiStock` é compartilhado e consumido ao longo de toda a rodada (vários itens do PV).
+ */
+export function explodeWithSemiStock(
+  graph: BomGraph,
+  productId: string,
+  multiplier: number,
+  acc: Map<string, number>,
+  semiStock: Map<string, number>,
+  stack: Set<string> = new Set()
+): void {
+  if (stack.has(productId)) return;
+  stack.add(productId);
+
+  if (!graph.hasBom(productId)) {
+    acc.set(productId, round4((acc.get(productId) ?? 0) + multiplier));
+    stack.delete(productId);
+    return;
+  }
+
+  for (const row of graph.childrenByParent.get(productId) ?? []) {
+    const cid = row.component_product_id;
+    let q = row.quantity * multiplier;
+    if (!Number.isFinite(q) || q <= 0) continue;
+
+    if (!graph.hasBom(cid)) {
+      acc.set(cid, round4((acc.get(cid) ?? 0) + q));
+      continue;
+    }
+    const free = semiStock.get(cid) ?? 0;
+    if (free > 0.0001) {
+      const use = round4(Math.min(free, q));
+      semiStock.set(cid, round4(free - use));
+      acc.set(cid, round4((acc.get(cid) ?? 0) + use));
+      q = round4(q - use);
+    }
+    if (q > 0.0001) explodeWithSemiStock(graph, cid, q, acc, semiStock, stack);
+  }
+
+  stack.delete(productId);
+}
+
+/** IDs de todos os intermediários (têm BOM) abaixo de `productId`. */
+export function intermediateProductIds(graph: BomGraph, productId: string): string[] {
+  const out = new Set<string>();
+  const walk = (pid: string, seen: Set<string>) => {
+    if (seen.has(pid)) return;
+    seen.add(pid);
+    for (const row of graph.childrenByParent.get(pid) ?? []) {
+      if (graph.hasBom(row.component_product_id)) {
+        out.add(row.component_product_id);
+        walk(row.component_product_id, seen);
+      }
+    }
+  };
+  walk(productId, new Set());
+  return [...out];
+}

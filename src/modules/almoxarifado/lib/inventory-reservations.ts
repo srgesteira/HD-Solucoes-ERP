@@ -4,6 +4,7 @@ import { asUntypedAdmin } from "@/shared/db/supabase/untyped-tables";
 import { roundInventoryQty } from "@/modules/almoxarifado/lib/inventory-availability";
 import { recordAuditEvent } from "@/modules/core/lib/audit/audit-log";
 import {
+  calculateNeededMaterialsForOrderItem,
   calculateNeededMaterialsForProductQty,
   type GrossMaterialNeed,
 } from "@/modules/pcp/lib/mrp-service";
@@ -258,11 +259,12 @@ export async function reserveMaterialsForProductionOrderItem(
   const qty = Number(item.quantity ?? 0);
   if (!Number.isFinite(qty) || qty <= 0) return { reservations: 0 };
 
-  const bomNeeds = await calculateNeededMaterialsForProductQty(
+  const bomNeeds = await calculateNeededMaterialsForOrderItem(
     admin,
     tenantId,
     item.product_id,
-    qty
+    qty,
+    orderItemId
   );
   const needs = await filterPhysicalSupplyNeeds(admin, tenantId, bomNeeds);
   if (!needs.length) return { reservations: 0 };

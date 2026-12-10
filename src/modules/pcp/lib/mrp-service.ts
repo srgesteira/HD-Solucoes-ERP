@@ -15,7 +15,9 @@ import {
 import { reserveMaterialsForProductionOrderItem } from "@/modules/almoxarifado/lib/inventory-reservations";
 import { ensureOrderItemOperations } from "@/modules/pcp/lib/product-routing-service";
 import {
+  explodeWithSemiStock,
   grossNeedsFromGraph,
+  intermediateProductIds,
   loadBomGraph,
   type BomGraph,
 } from "@/modules/pcp/lib/bom-graph";
@@ -249,6 +251,72 @@ export async function calculateNeededMaterialsForProductQty(
     product_id,
     gross_qty: round4(gross_qty),
   }));
+}
+
+/**
+ * Igual a calculateNeededMaterialsForProductQty, mas usa primeiro o estoque livre dos
+ * semi-elaborados (ex.: folha estampada pronta) antes de abrir em matéria-prima.
+ */
+export async function calculateNeededMaterialsWithSemiStock(
+  admin: Admin,
+  tenantId: string,
+  productId: string,
+  quantity: number,
+  graph: BomGraph,
+  semiStock: Map<string, number>
+): Promise<GrossMaterialNeed[]> {
+  const qty = Number(quantity ?? 0);
+  if (!Number.isFinite(qty) || qty <= 0) return [];
+  const missing = intermediateProductIds(graph, productId).filter((id) => !semiStock.has(id));
+  if (missing.length) {
+    const avail = await fetchProductAvailabilityMap(admin, tenantId, missing);
+    for (const id of missing) semiStock.set(id, physicalFreeStock(avail.get(id)));
+  }
+  const needs = new Map<string, number>();
+  explodeWithSemiStock(graph, productId, qty, needs, semiStock);
+  return [...needs.entries()].map(([product_id, gross_qty]) => ({
+    product_id,
+    gross_qty: round4(gross_qty),
+  }));
+}
+
+/**
+ * Necessidade de um item de OP usando o estoque de semi-elaborado: livre + o que já
+ * está empenhado para este mesmo item (senão, ao reprocessar, o próprio empenho
+ * "esconderia" o estoque e a OP voltaria a pedir matéria-prima).
+ */
+export async function calculateNeededMaterialsForOrderItem(
+  admin: Admin,
+  tenantId: string,
+  productId: string,
+  quantity: number,
+  orderItemId: string
+): Promise<GrossMaterialNeed[]> {
+  const graph = await loadBomGraph(admin, tenantId);
+  const inter = intermediateProductIds(graph, productId);
+  if (!inter.length) {
+    return calculateNeededMaterialsForProductQty(admin, tenantId, productId, quantity);
+  }
+  const avail = await fetchProductAvailabilityMap(admin, tenantId, inter);
+  const db = asUntypedAdmin(admin);
+  const { data: own } = await db
+    .from("inventory_reservations")
+    .select("product_id, quantity")
+    .eq("tenant_id", tenantId)
+    .eq("source_id", orderItemId)
+    .is("released_at", null)
+    .in("product_id", inter);
+  const ownBy = new Map<string, number>();
+  for (const r of (own ?? []) as Array<{ product_id: string; quantity: number }>) {
+    ownBy.set(r.product_id, (ownBy.get(r.product_id) ?? 0) + Number(r.quantity ?? 0));
+  }
+  const semiStock = new Map<string, number>();
+  for (const id of inter) {
+    const onHand = Number(avail.get(id)?.quantity_on_hand ?? 0);
+    const free = physicalFreeStock(avail.get(id)) + (ownBy.get(id) ?? 0);
+    semiStock.set(id, round4(Math.min(onHand, free)));
+  }
+  return calculateNeededMaterialsWithSemiStock(admin, tenantId, productId, quantity, graph, semiStock);
 }
 
 /** Para cada produto acabado no pedido, percorre a BOM e soma necessidades brutas. */
@@ -1004,6 +1072,8 @@ export async function processMrpForSalesOrder(
   };
   const materialAnchors = new Map<string, MaterialAnchor>();
   const bomGraph = options?.bomGraph ?? (await loadBomGraph(admin, tenantId));
+  /** Estoque livre de semi-elaborados, consumido ao longo dos itens deste PV. */
+  const semiStock = new Map<string, number>();
   const orderNumber = String(so.order_number ?? "");
   const orderPcpDate =
     so.pcp_deadline != null
@@ -1145,11 +1215,13 @@ export async function processMrpForSalesOrder(
     }
 
     const gross = hasBom
-      ? await calculateNeededMaterialsForProductQty(
+      ? await calculateNeededMaterialsWithSemiStock(
           admin,
           tenantId,
           row.product_id,
-          qty
+          qty,
+          bomGraph,
+          semiStock
         )
       : [];
     const requirements = gross.length
@@ -1328,11 +1400,12 @@ export async function processMrpForSalesOrder(
     const soiIds = lineRows.map((r) => r.id);
     const matIds = [...aggregatedGross.keys()];
 
+    // Todas as requisições em rascunho (sem PC) deste PV saem — inclusive de materiais
+    // que deixaram de ser necessários (ex.: semi-elaborado agora atendido pelo estoque).
     const { error: clearDraftErr } = await admin
       .from("purchase_order_items")
       .delete()
       .eq("tenant_id", tenantId)
-      .in("product_id", matIds)
       .in("sales_order_item_id", soiIds)
       .is("purchase_order_id", null)
       .eq("status", "draft");

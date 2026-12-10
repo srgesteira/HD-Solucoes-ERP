@@ -9,6 +9,7 @@ import {
   releaseProductionSupplyReservations,
 } from "@/modules/almoxarifado/lib/inventory-reservations";
 import {
+  calculateNeededMaterialsForOrderItem,
   calculateNeededMaterialsForProductQty,
   type GrossMaterialNeed,
 } from "@/modules/pcp/lib/mrp-service";
@@ -310,11 +311,12 @@ export async function getProductionSupplyBomPreview(
 ): Promise<ProductionSupplyBomPreview> {
   const ctx = await loadSupplyItemContext(admin, tenantId, orderItemId);
 
-  const bomNeeds = await calculateNeededMaterialsForProductQty(
+  const bomNeeds = await calculateNeededMaterialsForOrderItem(
     admin,
     tenantId,
     ctx.productId,
-    ctx.quantity
+    ctx.quantity,
+    ctx.orderItemId
   );
   const needs = await filterPhysicalSupplyNeeds(admin, tenantId, bomNeeds);
   if (!needs.length) {
@@ -543,11 +545,12 @@ export async function applyProductionSupply(
   if (normalized.explicit) {
     needs = await filterPhysicalSupplyNeeds(admin, tenantId, normalized.needs);
   } else {
-    const bomNeeds = await calculateNeededMaterialsForProductQty(
+    const bomNeeds = await calculateNeededMaterialsForOrderItem(
       admin,
       tenantId,
       productId,
-      qty
+      qty,
+      orderItemId
     );
     needs = await filterPhysicalSupplyNeeds(admin, tenantId, bomNeeds);
   }
