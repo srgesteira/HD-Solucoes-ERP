@@ -186,10 +186,29 @@ export async function listNotasFiscais(
     }
   }
 
+  // Entrada: NF lançada à mão no PC (sem passar pela caixa) — liga pelo número da NF.
+  const porNumero = new Map<string, { label: string; href: string }>();
+  if (opts.tipo === "entrada" && rows.length) {
+    const nums = [...new Set(rows.map((r) => String(r.numero ?? "").replace(/^0+/, "")).filter(Boolean))];
+    const { data: pos } = await admin
+      .from("purchase_orders")
+      .select("id, po_number, nf_numero" as "id")
+      .eq("tenant_id", tenantId)
+      .in("nf_numero" as "id", nums);
+    for (const p of (pos ?? []) as unknown as Array<{ id: string; po_number: string; nf_numero: string }>) {
+      porNumero.set(String(p.nf_numero).replace(/^0+/, ""), {
+        label: `PC ${p.po_number}`,
+        href: `/purchasing/orders/${p.id}`,
+      });
+    }
+  }
+
   return rows
     .map((r): NotaFiscalItem => {
       const key = digits(r.chaveAcesso);
-      const v = key ? vinculo.get(key) : undefined;
+      const v =
+        (key ? vinculo.get(key) : undefined) ??
+        porNumero.get(String(r.numero ?? "").replace(/^0+/, ""));
       return {
         bling_id: r.id,
         tipo: opts.tipo,
