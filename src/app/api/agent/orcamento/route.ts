@@ -14,6 +14,13 @@ import {
   confidentialPricingErrorMessage,
   findConfidentialPricingText,
 } from "@/modules/vendas/lib/sales/quote-confidential-guard";
+import {
+  buscarClientes,
+  buscarProdutos,
+  criarOrcamento,
+  editarOrcamento,
+  ehErro,
+} from "@/modules/agent/lib/orcamento-criar";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
@@ -27,6 +34,14 @@ export const maxDuration = 60;
  *
  * GET  ?orcamento=584 | ORC-2026-0584 | <uuid>               → resumo (JSON)
  * GET  ?orcamento=584&formato=pdf                             → PDF do orçamento (application/pdf)
+ * GET  ?produtos=<texto> | ?clientes=<texto>                 → busca (sem custo) para montar o orçamento
+ * POST { acao: "criar", cliente_id | cliente:{nome,cnpj?,contato?,telefone?,email?,cidade?,uf?},
+ *        itens:[{descricao, quantidade, preco_unitario, produto_id|produto_codigo, unidade?, observacao?}],
+ *        observacoes?, validade_dias?, prazo_entrega_dias_uteis?, condicao_pagamento?, frete?: FOB|CIF|Outro,
+ *        valor_frete?, email_cliente? }                       → rascunho (mesma lógica da tela) { id, numero, total }
+ *      Só preço de venda: campos de custo/fator/markup são recusados (400) e texto que cite
+ *      fator/custo/margem nas observações ou descrições é recusado (422).
+ * POST { orcamento, acao: "editar", itens?, observacoes? }    → substitui itens/observações (rascunho/revisão)
  * POST { orcamento, acao: "marcar_enviado", para?: [], assunto?, message_id? }
  *   → rascunho/revisão vira "sent" (send_count/revisão como no envio pela tela);
  *     já "sent" só soma send_count. Registra quote_marked_sent na auditoria.
@@ -117,6 +132,13 @@ async function getHandler(request: NextRequest) {
   const tenant = await resolveTenant(request, admin);
   if (typeof tenant !== "string") return tenant;
   const sp = request.nextUrl.searchParams;
+  if (sp.get("produtos") !== null || sp.get("clientes") !== null) {
+    const r =
+      sp.get("produtos") !== null
+        ? await buscarProdutos(admin, tenant, sp.get("produtos") ?? "")
+        : await buscarClientes(admin, tenant, sp.get("clientes") ?? "");
+    return ehErro(r) ? apiError(r.erro, r.status) : apiOk(r);
+  }
   const achado = await acharOrcamento(admin, tenant, sp.get("orcamento") ?? sp.get("id") ?? "");
   if (achado instanceof NextResponse) return achado;
   const quote = await carregar(admin, tenant, achado.id);
@@ -162,11 +184,48 @@ async function postHandler(request: NextRequest) {
   const tenant = await resolveTenant(request, admin);
   if (typeof tenant !== "string") return tenant;
   const b = (await request.json().catch(() => ({}))) as Record<string, unknown>;
-  if (String(b.acao ?? "") !== "marcar_enviado") return apiError('acao deve ser "marcar_enviado".', 400);
+  const acao = String(b.acao ?? "");
+  if (!["marcar_enviado", "criar", "editar"].includes(acao)) {
+    return apiError('acao deve ser "criar", "editar" ou "marcar_enviado".', 400);
+  }
+  if (acao === "criar") {
+    const r = await criarOrcamento(admin, tenant, b);
+    if (ehErro(r)) return apiError(r.erro, r.status);
+    await recordAuditEvent(admin, {
+      tenantId: tenant,
+      actorId: null,
+      actorEmail: "hd-central (robô)",
+      table: "quotes",
+      recordId: r.id,
+      eventKind: "quote_created_by_agent",
+      payload: { numero: r.numero, total: r.total, itens: r.itens, cliente: r.cliente },
+    });
+    return apiOk(r, 201);
+  }
   const achado = await acharOrcamento(admin, tenant, String(b.orcamento ?? b.id ?? ""));
   if (achado instanceof NextResponse) return achado;
   const quote = await carregar(admin, tenant, achado.id);
   if (quote instanceof NextResponse) return quote;
+
+  if (acao === "editar") {
+    const r = await editarOrcamento(
+      admin,
+      tenant,
+      quote as unknown as { id: string; status?: string | null; notes?: string | null; quote_number?: string | null },
+      b
+    );
+    if (ehErro(r)) return apiError(r.erro, r.status);
+    await recordAuditEvent(admin, {
+      tenantId: tenant,
+      actorId: null,
+      actorEmail: "hd-central (robô)",
+      table: "quotes",
+      recordId: quote.id,
+      eventKind: "quote_edited_by_agent",
+      payload: { numero: r.numero, total: r.total, itens: b.itens !== undefined, observacoes: b.observacoes !== undefined },
+    });
+    return apiOk(r);
+  }
 
   const status = quote.status ?? "";
   if (!SENDABLE_STATUSES.has(status)) {
