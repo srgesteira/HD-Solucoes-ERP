@@ -39,7 +39,11 @@ export const maxDuration = 60;
  * POST { acao: "criar", cliente_id | cliente:{nome,cnpj?,contato?,telefone?,email?,cidade?,uf?},
  *        itens:[{descricao, quantidade, preco_unitario, produto_id|produto_codigo, unidade?, observacao?}],
  *        observacoes?, validade_dias?, prazo_entrega_dias_uteis?, condicao_pagamento?, frete?: FOB|CIF|Outro,
- *        valor_frete?, email_cliente? }                       → rascunho (mesma lógica da tela) { id, numero, total }
+ *        valor_frete?, email_cliente?, parcelas?: [{dias, percentual}] }
+ *                                                             → rascunho (mesma lógica da tela) { id, numero, total }
+ *      parcelas: ex. [{"dias":0,"percentual":30},{"dias":21,"percentual":70}] = 30% à vista + 70% a 21 dias
+ *      da emissão; valores calculados sobre o total (última parcela fecha os centavos); dias com
+ *      espaçamento constante; soma = 100. condicao_pagamento junto vira o texto impresso.
  *      Só preço de venda: campos de custo/fator/markup são recusados (400) e texto que cite
  *      fator/custo/margem nas observações ou descrições é recusado (422).
  * POST { acao: "criar_produto", nome, familia_de?: "HD1-L1I00-001", codigo?, unidade?: "PC",
@@ -47,7 +51,9 @@ export const maxDuration = 60;
  *     → 201 { id, codigo, nome, criado: true } — produto ACABADO com a classificação de familia_de;
  *     código = próximo NNN da classificação (gatilho da tela). Mesmo nome exato → 200 criado:false.
  *     Custo, preço, fator, markup e margem → 400.
- * POST { orcamento, acao: "editar", itens?, observacoes? }    → substitui itens/observações (rascunho/revisão)
+ * POST { orcamento, acao: "editar", itens?, observacoes?, validade_dias?, prazo_entrega_dias_uteis?,
+ *        frete?, valor_frete?, condicao_pagamento?, parcelas? }
+ *     → altera só o que vier (rascunho/revisão); itens novos recalculam total e parcelas guardadas.
  * POST { orcamento, acao: "marcar_enviado", para?: [], assunto?, message_id? }
  *   → rascunho/revisão vira "sent" (send_count/revisão como no envio pela tela);
  *     já "sent" só soma send_count. Registra quote_marked_sent na auditoria.
