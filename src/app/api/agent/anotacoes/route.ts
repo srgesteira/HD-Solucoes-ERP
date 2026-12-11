@@ -20,6 +20,12 @@ export const maxDuration = 60;
  *   → grava a nota no CRM (oportunidade do orçamento), agenda o próximo follow-up
  *     (próxima ação + data) e, se `perdido`, marca o orçamento como rejeitado (motivo mais próximo).
  * GET  [?ate=AAAA-MM-DD] → follow-ups vencidos até a data (padrão: hoje), com a última nota.
+ *
+ * Diário (11/12/2026 — alinhar HD Central e Claude chat, que trabalham em paralelo):
+ * POST { nota, autor?: "claude_chat" | "hd_central", ref?: "PC 66/2026", pv?: "32", fechar_evento?: 307 }
+ *   sem `orcamento` → grava a nota no diário (eventos_hd robo=<autor>, tipo=nota, já resolvido: não entra na fila)
+ *   e, se `fechar_evento`, marca esse evento como resolvido.
+ * GET ?diario=1 [&dias=3] → notas do diário dos últimos N dias (padrão 3), mais recentes primeiro.
  */
 
 type Admin = ReturnType<typeof createSupabaseAdminClient>;
@@ -51,6 +57,48 @@ const MOTIVOS: Array<[RegExp, string]> = [
   [/erro/i, "Erro no orçamento"],
   [/desist|cancel|n[aã]o (vai|vão) fazer|perdeu|perdido|outro fornecedor|fechou com/i, "Cliente desistiu"],
 ];
+
+
+const AUTORES = ["claude_chat", "hd_central"];
+
+/** Diário compartilhado: nota sem orçamento vira evento já resolvido (robo = autor, tipo = nota). */
+async function gravarDiario(db: ReturnType<typeof asUntypedAdmin>, tenant: string, b: Record<string, unknown>, nota: string) {
+  const autorIn = String(b.autor ?? "claude_chat").trim().toLowerCase();
+  const autor = AUTORES.includes(autorIn) ? autorIn : "claude_chat";
+  const ref = typeof b.ref === "string" ? b.ref.trim().slice(0, 120) : "";
+  const pv = typeof b.pv === "string" || typeof b.pv === "number" ? String(b.pv).trim().slice(0, 40) : "";
+  const fechar = Number(b.fechar_evento);
+  const agora = new Date().toISOString();
+  const ins = await db
+    .from("eventos_hd")
+    .insert({
+      tenant_id: tenant,
+      robo: autor,
+      tipo: "nota",
+      severidade: "baixo",
+      status: "resolvido",
+      resumo: nota.slice(0, 4000),
+      dedupe_key: `nota:${autor}:${agora}`,
+      pv: pv || null,
+      payload: { ref: ref || null, fechou_evento: Number.isInteger(fechar) && fechar > 0 ? fechar : null },
+      origem: "diario",
+    })
+    .select("id")
+    .single();
+  if (ins.error) return apiError("Diário: " + ins.error.message, 500);
+  let evento: { id: number; status: string } | null = null;
+  if (Number.isInteger(fechar) && fechar > 0) {
+    const { data: ev } = await db.from("eventos_hd").select("id, status").eq("tenant_id", tenant).eq("id", fechar).maybeSingle();
+    const atual = ev as { id: number; status: string } | null;
+    if (!atual) return apiOk({ diario: true, id: (ins.data as { id: number }).id, evento: { id: fechar, erro: "não encontrado" } });
+    if (atual.status !== "resolvido" && atual.status !== "descartado") {
+      const up = await db.from("eventos_hd").update({ status: "resolvido" }).eq("tenant_id", tenant).eq("id", fechar);
+      if (up.error) return apiError("Fechar evento: " + up.error.message, 500);
+    }
+    evento = { id: fechar, status: atual.status === "descartado" ? "descartado" : "resolvido" };
+  }
+  return apiOk({ diario: true, id: (ins.data as { id: number }).id, autor, evento });
+}
 
 async function postHandler(request: NextRequest) {
   const admin = createSupabaseAdminClient();
@@ -153,6 +201,7 @@ async function postHandler(request: NextRequest) {
   }
 
   const orc = String(b.orcamento ?? "").trim();
+  if (!orc && nota) return gravarDiario(db, tenant, b, nota);
   if (!orc || !nota) return apiError("Informe orcamento e nota.", 400);
 
   const num = orc.match(/(\d+)\D*$/)?.[1] ?? "";
@@ -235,7 +284,31 @@ async function getHandler(request: NextRequest) {
   const tenant = await resolveTenant(request, admin);
   if (typeof tenant !== "string") return tenant;
   const db = asUntypedAdmin(admin);
-  const ate = request.nextUrl.searchParams.get("ate") ?? todayIsoSaoPaulo();
+  const sp = request.nextUrl.searchParams;
+  if (sp.get("diario")) {
+    const dias = Math.min(Math.max(Number(sp.get("dias") ?? 3) || 3, 1), 60);
+    const desde = new Date(Date.now() - dias * 86400000).toISOString();
+    const { data, error } = await db
+      .from("eventos_hd")
+      .select("id, robo, resumo, pv, payload, criado_em")
+      .eq("tenant_id", tenant)
+      .eq("tipo", "nota")
+      .gte("criado_em", desde)
+      .order("criado_em", { ascending: false })
+      .limit(200);
+    if (error) return apiError(error.message, 500);
+    const notas = ((data ?? []) as Array<{ id: number; robo: string; resumo: string; pv: string | null; payload: Record<string, unknown> | null; criado_em: string }>).map((n) => ({
+      id: n.id,
+      autor: n.robo,
+      em: n.criado_em,
+      nota: n.resumo,
+      pv: n.pv,
+      ref: (n.payload?.ref as string | undefined) ?? null,
+      fechou_evento: (n.payload?.fechou_evento as number | undefined) ?? null,
+    }));
+    return apiOk({ dias, total: notas.length, notas });
+  }
+  const ate = sp.get("ate") ?? todayIsoSaoPaulo();
   const { data, error } = await db
     .from("crm_opportunities")
     .select("id, title, stage, amount, next_action, next_action_at, quote:quotes(quote_number, client_name, status)")
