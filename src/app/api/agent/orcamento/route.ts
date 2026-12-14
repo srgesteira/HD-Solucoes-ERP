@@ -4,6 +4,10 @@ import { createSupabaseAdminClient } from "@/shared/db/supabase/admin";
 import { apiError, apiOk } from "@/modules/core/lib/http";
 import { getCurrentTenantId, isCurrentUserTenantAdmin } from "@/modules/core/lib/tenant";
 import { recordAuditEvent } from "@/modules/core/lib/audit/audit-log";
+import { asUntypedAdmin } from "@/shared/db/supabase/untyped-tables";
+import { createServerSupabaseClient } from "@/shared/db/supabase/server";
+import { convertQuoteToSalesOrder } from "@/modules/vendas/lib/sales/quote-convert";
+import { confirmarPedidoEfetivado } from "@/modules/vendas/lib/sales/confirm-sales-order";
 import { criarProdutoAcabado } from "@/modules/agent/lib/produto-criar";
 import type { Tables } from "@/modules/core/types/database";
 import type { QuotePrintData } from "@/modules/vendas/lib/sales/quote-display";
@@ -26,7 +30,7 @@ import {
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
 /** Geração de PDF com Chromium headless (cold start ~5–10 s). */
-export const maxDuration = 60;
+export const maxDuration = 120;
 
 /**
  * Orçamento para a HD Central (Claude) — o mesmo PDF do botão "Baixar PDF" e o
@@ -57,6 +61,11 @@ export const maxDuration = 60;
  * POST { orcamento, acao: "marcar_enviado", para?: [], assunto?, message_id? }
  *   → rascunho/revisão vira "sent" (send_count/revisão como no envio pela tela);
  *     já "sent" só soma send_count. Registra quote_marked_sent na auditoria.
+ * POST { orcamento, acao: "aprovar", pc_cliente: "4500123" | "E-mail Fulano 14/12", manter_pendente?: false }
+ *   → cliente aprovou (14/12/2026, Helder): mesmo caminho do botão Aprovar da tela —
+ *     orçamento "approved", vira pedido de venda (PV) e, pela Norma de 04/12, o PV já nasce
+ *     confirmado: contas a receber sincronizadas, acabado empenhado e MRP rodado (requisições).
+ *     Já convertido → devolve o PV existente (idempotente). Nada sai para fora.
  */
 
 type Admin = ReturnType<typeof createSupabaseAdminClient>;
@@ -191,14 +200,111 @@ async function getHandler(request: NextRequest) {
   }
 }
 
+/** Quem aparece como autor do PV: o usuário logado ou, com a chave do robô, o 1.º administrador (igual ao Comprador). */
+async function usuarioDoPedido(request: NextRequest, admin: Admin, tenant: string): Promise<string | NextResponse> {
+  const key = (process.env.AGENT_API_KEY ?? "").trim();
+  const sent = (request.headers.get("authorization") ?? "").trim().replace(/^bearer\s+/i, "").trim();
+  if (!(key && sent && sent === key)) {
+    const supabase = await createServerSupabaseClient();
+    const {
+      data: { user },
+    } = await supabase.auth.getUser();
+    if (user) return user.id;
+  }
+  const { data: adm } = await asUntypedAdmin(admin)
+    .from("user_profiles")
+    .select("id")
+    .eq("tenant_id", tenant)
+    .eq("role", "admin")
+    .order("created_at", { ascending: true })
+    .limit(1);
+  const id = (adm?.[0] as { id?: string } | undefined)?.id;
+  return id ?? apiError("Nenhum administrador no tenant.", 403);
+}
+
+async function aprovarOrcamento(
+  request: NextRequest,
+  admin: Admin,
+  tenant: string,
+  quoteId: string,
+  b: Record<string, unknown>
+) {
+  const pc = String(b.pc_cliente ?? b.customer_po_number ?? "").trim();
+  if (!pc) return apiError('Informe pc_cliente (n.º do pedido do cliente ou, sem n.º, ex. "E-mail Fulano 14/12").', 400);
+  if (pc.length > 60) return apiError("pc_cliente: máximo 60 caracteres.", 400);
+
+  const { data: q, error: qErr } = await admin
+    .from("quotes")
+    .select("id, quote_number, status, converted_to_sale_id")
+    .eq("id", quoteId)
+    .eq("tenant_id", tenant)
+    .maybeSingle();
+  if (qErr) return apiError("Erro ao buscar orçamento: " + qErr.message, 500);
+  if (!q) return apiError("Orçamento não encontrado", 404);
+
+  if (q.converted_to_sale_id) {
+    const { data: so } = await admin
+      .from("sales_orders")
+      .select("id, order_number, status")
+      .eq("id", q.converted_to_sale_id)
+      .eq("tenant_id", tenant)
+      .maybeSingle();
+    return apiOk({ ja_convertido: true, orcamento: q.quote_number, sales_order_id: q.converted_to_sale_id, pedido: so?.order_number ?? null, status_pedido: so?.status ?? null });
+  }
+  const status = q.status ?? "";
+  if (!["draft", "sent", "revision", "approved"].includes(status)) {
+    return apiError(`Orçamento em "${status}": só rascunho, revisão, enviado ou aprovado viram pedido.`, 409);
+  }
+
+  const userId = await usuarioDoPedido(request, admin, tenant);
+  if (userId instanceof NextResponse) return userId;
+
+  if (status !== "approved") {
+    const { error } = await admin.from("quotes").update({ status: "approved" }).eq("id", quoteId).eq("tenant_id", tenant);
+    if (error) return apiError("Erro ao aprovar: " + error.message, 500);
+  }
+
+  const r = await convertQuoteToSalesOrder(admin, tenant, quoteId, userId, { customer_po_number: pc });
+  if (!r.ok) return apiError(r.message, r.status);
+
+  const { data: order } = await admin
+    .from("sales_orders")
+    .select("id, order_number")
+    .eq("id", r.salesOrderId)
+    .eq("tenant_id", tenant)
+    .maybeSingle();
+  const numero = order?.order_number ?? r.orderNumber;
+
+  await recordAuditEvent(admin, {
+    tenantId: tenant,
+    actorId: null,
+    actorEmail: "hd-central (robô)",
+    table: "quotes",
+    recordId: quoteId,
+    eventKind: "quote_approved_and_converted",
+    payload: { sales_order_id: r.salesOrderId, order_number: numero, pc_cliente: pc, via: "agent" },
+  });
+
+  const confirmacao =
+    b.manter_pendente === true
+      ? null
+      : await confirmarPedidoEfetivado(admin, tenant, r.salesOrderId, userId).catch((e) => ({
+          confirmado: false,
+          motivo: e instanceof Error ? e.message : String(e),
+          avisos: [] as string[],
+        }));
+
+  return apiOk({ orcamento: q.quote_number, status_antes: status, sales_order_id: r.salesOrderId, pedido: numero, pc_cliente: pc, confirmacao }, 201);
+}
+
 async function postHandler(request: NextRequest) {
   const admin = createSupabaseAdminClient();
   const tenant = await resolveTenant(request, admin);
   if (typeof tenant !== "string") return tenant;
   const b = (await request.json().catch(() => ({}))) as Record<string, unknown>;
   const acao = String(b.acao ?? "");
-  if (!["marcar_enviado", "criar", "editar", "criar_produto"].includes(acao)) {
-    return apiError('acao deve ser "criar", "editar", "marcar_enviado" ou "criar_produto".', 400);
+  if (!["marcar_enviado", "criar", "editar", "criar_produto", "aprovar"].includes(acao)) {
+    return apiError('acao deve ser "criar", "editar", "marcar_enviado", "aprovar" ou "criar_produto".', 400);
   }
   if (acao === "criar_produto") {
     const r = await criarProdutoAcabado(admin, tenant, b);
@@ -234,6 +340,8 @@ async function postHandler(request: NextRequest) {
   if (achado instanceof NextResponse) return achado;
   const quote = await carregar(admin, tenant, achado.id);
   if (quote instanceof NextResponse) return quote;
+
+  if (acao === "aprovar") return aprovarOrcamento(request, admin, tenant, quote.id, b);
 
   if (acao === "editar") {
     const r = await editarOrcamento(
