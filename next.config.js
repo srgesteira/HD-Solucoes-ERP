@@ -35,6 +35,9 @@ const nextConfig = {
     "/api/purchasing/orders/[id]/email": [
       "./node_modules/.pnpm/@sparticuz+chromium@*/node_modules/@sparticuz/chromium/bin/**",
     ],
+    "/api/agent/orcamento": [
+      "./node_modules/.pnpm/@sparticuz+chromium@*/node_modules/@sparticuz/chromium/bin/**",
+    ],
     "/api/sales/quotes/[id]/send-email": [
       "./node_modules/.pnpm/@sparticuz+chromium@*/node_modules/@sparticuz/chromium/bin/**",
     ],
