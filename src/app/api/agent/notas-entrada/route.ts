@@ -6,6 +6,7 @@ import { getCurrentTenantId, isCurrentUserTenantAdmin } from "@/modules/core/lib
 import { comLogDoRobo } from "@/modules/agent/lib/governance";
 import { getBlingConnectionStatus } from "@/modules/fiscal/lib/bling/bling-client";
 import { syncInboundNfeInboxFromBling, type BlingInboxMeta } from "@/modules/faturamento/lib/bling-received-nfe";
+import { syncInboundNfeInboxFromFocus } from "@/modules/faturamento/lib/inbound-nfe-inbox-service";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
@@ -29,6 +30,9 @@ export const maxDuration = 120;
  *                                 ignorada
  *     &pendentes=1             → só as que pedem ação (pc_aguardando_material e sem_pc)
  * POST { acao: "sincronizar", dias?: 45 } → roda agora a mesma sincronização do cron (Bling → inbox).
+ * POST { acao: "manifestar" }  → Helder 14/12/2026 ("pode aceitar as notas"): pela Focus NFe (MDe) dá ciência da
+ *                               operação em toda NF-e emitida contra o CNPJ e baixa o XML; em seguida roda a
+ *                               sincronização do Bling (que liga ao PC e lança a NF no PC recebido).
  */
 
 type Admin = ReturnType<typeof createSupabaseAdminClient>;
@@ -126,12 +130,21 @@ async function postHandler(request: NextRequest): Promise<NextResponse> {
   const tenant = await resolveTenant(request, admin);
   if (tenant instanceof NextResponse) return tenant;
   const b = (await request.json().catch(() => ({}))) as Record<string, unknown>;
-  if (String(b.acao ?? "") !== "sincronizar") return apiError('acao inválida: use "sincronizar".', 400);
+  const acao = String(b.acao ?? "");
+  if (acao !== "sincronizar" && acao !== "manifestar") return apiError('acao inválida: use "sincronizar" ou "manifestar".', 400);
+  let focus: unknown = null;
+  if (acao === "manifestar") {
+    try {
+      focus = await syncInboundNfeInboxFromFocus(admin, tenant);
+    } catch (e) {
+      return apiError("Manifestação pela Focus não disponível: " + (e instanceof Error ? e.message : String(e)), 409);
+    }
+  }
   const st = await getBlingConnectionStatus(admin, tenant);
   if (!st.connected) return apiError("Bling não está conectado no ERP.", 409);
   const dias = Number(b.dias);
   const r = await syncInboundNfeInboxFromBling(admin, tenant, { days: Number.isFinite(dias) && dias > 0 ? dias : undefined });
-  return apiOk(r);
+  return apiOk(acao === "manifestar" ? { focus, bling: r } : r);
 }
 
 export const GET = comLogDoRobo("notas-entrada", "hd_central", getHandler);
