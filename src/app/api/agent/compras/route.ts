@@ -8,7 +8,7 @@ import { finalizePurchaseOrderReceive } from "@/modules/compras/lib/purchasing/p
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
-export const maxDuration = 60;
+export const maxDuration = 300;
 
 /**
  * Histórico de compras por item — SOMENTE LEITURA (13/12/2026, pedido do Helder para o Comprador).
