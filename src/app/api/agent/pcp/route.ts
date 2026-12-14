@@ -18,7 +18,9 @@ export const maxDuration = 60;
  * GET  [?pv=21]  → para cada PV aberto: prazo, compras ligadas (previsão, confirmação, atraso),
  *                  plano de produção, previsão de pronto e alertas. Sem alterar nada.
  *                  `?so_alertas=1` devolve só os PVs com alerta (é o que o n8n usa às 7h30).
- * POST { pv, etapa?, pronto?, solda?, pintura?, pcs?, nota? } → grava/atualiza o plano do PV.
+ * POST { pv, etapa?, pronto?, solda?, pintura?, pcs?, nota?, entrega? } → grava/atualiza o plano do PV.
+ *   entrega (14/12/2026): como o pedido pronto sai — fob_avisado (e-mail "disponível para retirada" enviado),
+ *   retirada_agendada, transporte_hd (Helder arranjou o transporte), entregue. Vazio = ainda combinar.
  *
  * O plano fica no campo "resposta do PCP" do pedido (pcp_reply_comercial_observation), numa linha:
  *   PCP | etapa=compra | pronto=2026-11-21 | solda=sim | pintura=sim | pcs=43/2026,50/2026 | nota livre
@@ -100,7 +102,9 @@ type Plano = {
   pintura?: boolean;
   pcs: string[];
   nota?: string;
+  entrega?: string;
 };
+const ENTREGAS = ["fob_avisado", "retirada_agendada", "transporte_hd", "entregue"] as const;
 
 function lerPlano(txt: string | null | undefined): Plano | null {
   const t = (txt ?? "").trim();
@@ -118,6 +122,7 @@ function lerPlano(txt: string | null | undefined): Plano | null {
     else if (k === "pronto" && isoOk(v)) p.pronto = v;
     else if (k === "solda") p.solda = v === "sim";
     else if (k === "pintura") p.pintura = v === "sim";
+    else if (k === "entrega") p.entrega = v;
     else if (k === "pcs") p.pcs = v.split(",").map((s) => s.trim()).filter(Boolean);
   }
   if (livres.length) p.nota = livres.join(" | ");
@@ -131,6 +136,7 @@ function escreverPlano(p: Plano): string {
   if (p.solda !== undefined) partes.push(`solda=${p.solda ? "sim" : "nao"}`);
   if (p.pintura !== undefined) partes.push(`pintura=${p.pintura ? "sim" : "nao"}`);
   if (p.pcs.length) partes.push(`pcs=${p.pcs.join(",")}`);
+  if (p.entrega) partes.push(`entrega=${p.entrega}`);
   if (p.nota) partes.push(p.nota.replace(/\|/g, "/"));
   return partes.join(" | ");
 }
@@ -303,6 +309,8 @@ async function analisar(admin: Admin, tenant: string, lista: PV[]) {
     if (entrega && entrega < hoje) alertas.push(`ATRASADO: entrega era ${br(entrega)}.`);
     else if (entrega && diff(entrega, hoje) <= 3 && etapa !== "pronto" && etapa !== "expedido")
       alertas.push(`Entrega em ${diff(entrega, hoje)} dia(s) e etapa ainda é "${etapa}".`);
+    if (etapa === "pronto" && !plano?.entrega)
+      alertas.push("PRONTO: combinar a entrega antes da NF (FOB → e-mail \"disponível para retirada\" com OK do Helder; por nossa conta → Helder define o transporte).");
 
     // Folga (4.2) = dias úteis até a entrega − dias úteis que ainda faltam.
     const pendentesSemAco = pendentes.filter((c) => !/l[ií]der/i.test(c.fornecedor));
@@ -418,6 +426,12 @@ async function postHandler(request: NextRequest) {
   if (typeof b.pintura === "boolean") plano.pintura = b.pintura;
   if (Array.isArray(b.pcs)) plano.pcs = [...new Set([...plano.pcs, ...b.pcs.map((x) => String(x).trim()).filter(Boolean)])];
   if (typeof b.nota === "string") plano.nota = b.nota.trim() || undefined;
+  if (b.entrega !== undefined) {
+    const e = String(b.entrega ?? "").toLowerCase();
+    if (!e) delete plano.entrega;
+    else if ((ENTREGAS as readonly string[]).includes(e)) plano.entrega = e;
+    else return apiError(`entrega deve ser: ${ENTREGAS.join(", ")}.`, 400);
+  }
 
   const db = asUntypedAdmin(admin);
   const agora = new Date().toISOString();

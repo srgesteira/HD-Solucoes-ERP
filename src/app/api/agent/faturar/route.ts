@@ -48,6 +48,11 @@ type Pedido = {
   customer_po_number: string | null;
   fiscal_status: string | null;
   ready_for_invoice: boolean | null;
+  shipping_type?: string | null;
+  carrier_name?: string | null;
+  freight_cost?: number | null;
+  freight_payer?: string | null;
+  pcp_reply_comercial_observation?: string | null;
 };
 
 async function acharPedido(admin: Admin, tenant: string, pv: string): Promise<Pedido | string> {
@@ -55,7 +60,7 @@ async function acharPedido(admin: Admin, tenant: string, pv: string): Promise<Pe
   const q = pv.trim().toUpperCase();
   if (!q) return "Informe o pedido (pv).";
   const campos =
-    "id, order_number, status, order_date, client_name, client_email, total, invoice_document_type, customer_po_number, fiscal_status, ready_for_invoice";
+    "id, order_number, status, order_date, client_name, client_email, total, invoice_document_type, customer_po_number, fiscal_status, ready_for_invoice, shipping_type, carrier_name, freight_cost, freight_payer, pcp_reply_comercial_observation";
   const exato = await db.from("sales_orders").select(campos).eq("tenant_id", tenant).eq("order_number", q).limit(1);
   if (exato.error) return exato.error.message;
   if (exato.data?.length) return exato.data[0] as Pedido;
@@ -123,6 +128,14 @@ async function resumo(admin: Admin, tenant: string, so: Pedido) {
       pc_cliente: so.customer_po_number,
       fiscal: so.fiscal_status,
       material_pronto: so.ready_for_invoice,
+      // 14/12/2026 (Helder): pedido pronto → combinar a entrega ANTES da NF (FOB = e-mail "disponível para retirada").
+      frete: {
+        tipo: so.shipping_type ?? null,
+        transportadora: so.carrier_name ?? null,
+        valor: Number(so.freight_cost ?? 0),
+        quem_paga: so.freight_payer ?? null,
+      },
+      entrega: (so.pcp_reply_comercial_observation ?? "").match(/\bentrega=([a-z_]+)/)?.[1] ?? null,
     },
     itens: itens ?? [],
     pode_emitir: gate.ok,
