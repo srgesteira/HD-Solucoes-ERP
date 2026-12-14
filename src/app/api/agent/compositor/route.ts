@@ -6,6 +6,7 @@ import { getCurrentTenantId, isCurrentUserTenantAdmin } from "@/modules/core/lib
 import { resolveLaborHourlyRateForBom } from "@/modules/rh/lib/labor-cost-utils";
 import { recalculateProductCost } from "@/modules/engenharia/lib/products/recalculate-product-cost";
 import { propagateComponentCostChange } from "@/modules/engenharia/lib/products/propagate-component-cost";
+import { recordProductPriceHistory } from "@/modules/engenharia/lib/products/product-price-history";
 import { syncProductHasCompositionFromBom } from "@/modules/engenharia/lib/products/sync-has-composition";
 import {
   canProductHaveBom,
@@ -30,6 +31,9 @@ export const maxDuration = 120;
  *        linhas: [{ codigo, quantidade, custo_unitario? }],          // MO pelo cadastro (prefixo MO); "MO externa avulsa": { mo_externa: "descrição", quantidade, custo_unitario }
  *        substituir?: boolean,                                       // só troca uma composição existente se true
  *        simular?: boolean }                                         // calcula sem gravar
+ * POST { acao: "custo", codigo: "MP-100-001", custo: 3.0677, motivo: "Onpaper PC 54/55" }   (14/12/2026, Helder)
+ *     → custo de compra de um item SEM composição (matéria-prima/MO/compra): grava o custo + histórico
+ *       e recalcula em cascata todas as composições que usam o item. Nada sai para fora.
  */
 
 type Admin = ReturnType<typeof createSupabaseAdminClient>;
@@ -193,6 +197,28 @@ async function prepararLinhas(admin: Admin, db: Db, tenant: string, linhas: Linh
   return out;
 }
 
+async function atualizarCusto(admin: ReturnType<typeof createSupabaseAdminClient>, db: Db, tenant: string, b: Record<string, unknown>) {
+  const codigo = String(b.codigo ?? "").trim();
+  const custo = Number(b.custo);
+  const motivo = String(b.motivo ?? "").trim().slice(0, 200);
+  if (!codigo) return apiError("Informe codigo.", 400);
+  if (!Number.isFinite(custo) || custo <= 0) return apiError("custo inválido (número > 0).", 400);
+  if (!motivo) return apiError("Informe motivo (ex.: fornecedor + PC/NF de onde veio o preço).", 400);
+  const p = await porCodigo(db, tenant, codigo);
+  if (!p) return apiError(`Produto ${codigo} não encontrado (ou código repetido).`, 404);
+  if (p.has_composition) return apiError(`${codigo} tem composição: o custo dele vem dos componentes — atualize o componente.`, 400);
+  const antes = Number(p.cost_price ?? 0);
+  if (antes > 0 && (custo > antes * 5 || custo < antes / 5))
+    return apiError(`Custo novo ${custo} é mais de 5× diferente do atual ${antes}: confira a unidade com o Helder.`, 409);
+  await recordProductPriceHistory(admin, tenant, p.id, {
+    priceType: "purchase",
+    value: Math.round(custo * 10000) / 10000,
+    notes: `HD Central (robô): ${motivo}`,
+  });
+  const cascata = await propagateComponentCostChange(admin, tenant, p.id);
+  return apiOk({ codigo: p.technical_code, nome: p.name, custo_antes: antes, custo_novo: custo, cascata });
+}
+
 async function postHandler(request: NextRequest) {
   const admin = createSupabaseAdminClient();
   const quem = await resolver(request, admin);
@@ -212,7 +238,8 @@ async function postHandler(request: NextRequest) {
   } catch {
     return apiError("Body inválido", 400);
   }
-  if (body.acao !== "montar") return apiError('Use acao: "montar".', 400);
+  if (body.acao === "custo") return atualizarCusto(admin, db, tenant, body as unknown as Record<string, unknown>);
+  if (body.acao !== "montar") return apiError('Use acao: "montar" ou "custo".', 400);
   const linhasIn = Array.isArray(body.linhas) ? body.linhas : [];
   if (!linhasIn.length) return apiError("Sem linhas de composição.", 400);
   if (linhasIn.length > 200) return apiError("Mais de 200 linhas — divida em semi-elaborados.", 400);

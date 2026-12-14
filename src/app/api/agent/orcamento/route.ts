@@ -25,6 +25,7 @@ import {
   criarOrcamento,
   editarOrcamento,
   ehErro,
+  resolverCliente,
 } from "@/modules/agent/lib/orcamento-criar";
 
 export const dynamic = "force-dynamic";
@@ -50,6 +51,10 @@ export const maxDuration = 120;
  *      espaçamento constante; soma = 100. condicao_pagamento junto vira o texto impresso.
  *      Só preço de venda: campos de custo/fator/markup são recusados (400) e texto que cite
  *      fator/custo/margem nas observações ou descrições é recusado (422).
+ * POST { acao: "cadastrar_cliente", cliente:{nome,cnpj?,telefone?,email?,cidade?,uf?},
+ *        contato?:{nome, email?, telefone?, whatsapp?, cargo?, principal?, decisor?, nota?} }   (14/12/2026)
+ *     → acha ou cria o cliente (mesma regra do "criar") e grava o contato no CRM (não duplica por e-mail/WhatsApp).
+ *       Cliente achado sem telefone/e-mail recebe os que vierem. Nada sai para fora.
  * POST { acao: "criar_produto", nome, familia_de?: "HD1-L1I00-001", codigo?, unidade?: "PC",
  *        descricao_tecnica?, descricao?, ncm? }
  *     → 201 { id, codigo, nome, criado: true } — produto ACABADO com a classificação de familia_de;
@@ -297,15 +302,82 @@ async function aprovarOrcamento(
   return apiOk({ orcamento: q.quote_number, status_antes: status, sales_order_id: r.salesOrderId, pedido: numero, pc_cliente: pc, confirmacao }, 201);
 }
 
+async function cadastrarCliente(admin: Admin, tenant: string, b: Record<string, unknown>) {
+  const cli = await resolverCliente(admin, tenant, { cliente: b.cliente });
+  if (ehErro(cli)) return apiError(cli.erro, cli.status);
+  const db = asUntypedAdmin(admin);
+  const t = (v: unknown) => (v === undefined || v === null ? null : String(v).trim() || null);
+  const dig = (v: unknown) => String(v ?? "").replace(/\D/g, "");
+  const c = (b.cliente && typeof b.cliente === "object" ? b.cliente : {}) as Record<string, unknown>;
+  // completa telefone/e-mail do cadastro se estiverem vazios
+  const { data: atual } = await db.from("customers").select("phone, email").eq("id", cli.id).eq("tenant_id", tenant).maybeSingle();
+  const patch: Record<string, string> = {};
+  const a = (atual ?? {}) as { phone?: string | null; email?: string | null };
+  if (!a.phone && t(c.telefone)) patch.phone = t(c.telefone)!;
+  if (!a.email && t(c.email)) patch.email = t(c.email)!;
+  if (Object.keys(patch).length) await db.from("customers").update(patch).eq("id", cli.id).eq("tenant_id", tenant);
+
+  let contato: Record<string, unknown> | null = null;
+  const k = (b.contato && typeof b.contato === "object" ? b.contato : null) as Record<string, unknown> | null;
+  if (k) {
+    const nome = t(k.nome);
+    if (!nome) return apiError("contato.nome é obrigatório.", 400);
+    const email = t(k.email)?.toLowerCase() ?? null;
+    const zap = dig(k.whatsapp) || null;
+    const { data: existentes } = await db
+      .from("crm_contacts")
+      .select("id, name, email, whatsapp, phone")
+      .eq("tenant_id", tenant)
+      .eq("customer_id", cli.id);
+    const lista = (existentes ?? []) as Array<{ id: string; name: string; email: string | null; whatsapp: string | null; phone: string | null }>;
+    const ja = lista.find(
+      (x) => (email && (x.email ?? "").toLowerCase() === email) || (zap && dig(x.whatsapp).endsWith(zap.slice(-10)))
+    );
+    if (ja) contato = { id: ja.id, nome: ja.name, criado: false };
+    else {
+      if (k.principal === true) await db.from("crm_contacts").update({ is_primary: false }).eq("tenant_id", tenant).eq("customer_id", cli.id);
+      const { data: novo, error } = await db
+        .from("crm_contacts")
+        .insert({
+          tenant_id: tenant,
+          customer_id: cli.id,
+          name: nome,
+          role: t(k.cargo),
+          email,
+          phone: t(k.telefone),
+          whatsapp: zap,
+          is_primary: k.principal === true || !lista.length,
+          is_decision_maker: k.decisor === true,
+          notes: t(k.nota),
+        })
+        .select("id, name")
+        .single();
+      if (error || !novo) return apiError("Erro ao gravar o contato: " + (error?.message ?? "?"), 500);
+      contato = { id: (novo as { id: string }).id, nome: (novo as { name: string }).name, criado: true };
+    }
+  }
+  await recordAuditEvent(admin, {
+    tenantId: tenant,
+    actorId: null,
+    actorEmail: "hd-central (robô)",
+    table: "customers",
+    recordId: cli.id,
+    eventKind: "customer_registered_by_agent",
+    payload: { cliente: cli.nome, criado: cli.criado, completou: Object.keys(patch), contato },
+  });
+  return apiOk({ cliente: { id: cli.id, nome: cli.nome, criado: cli.criado, completou: Object.keys(patch) }, contato }, cli.criado ? 201 : 200);
+}
+
 async function postHandler(request: NextRequest) {
   const admin = createSupabaseAdminClient();
   const tenant = await resolveTenant(request, admin);
   if (typeof tenant !== "string") return tenant;
   const b = (await request.json().catch(() => ({}))) as Record<string, unknown>;
   const acao = String(b.acao ?? "");
-  if (!["marcar_enviado", "criar", "editar", "criar_produto", "aprovar"].includes(acao)) {
-    return apiError('acao deve ser "criar", "editar", "marcar_enviado", "aprovar" ou "criar_produto".', 400);
+  if (!["marcar_enviado", "criar", "editar", "criar_produto", "aprovar", "cadastrar_cliente"].includes(acao)) {
+    return apiError('acao deve ser "criar", "editar", "marcar_enviado", "aprovar", "criar_produto" ou "cadastrar_cliente".', 400);
   }
+  if (acao === "cadastrar_cliente") return cadastrarCliente(admin, tenant, b);
   if (acao === "criar_produto") {
     const r = await criarProdutoAcabado(admin, tenant, b);
     if (ehErro(r)) return apiError(r.erro, r.status);
