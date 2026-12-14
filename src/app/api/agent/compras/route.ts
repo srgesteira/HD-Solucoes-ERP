@@ -4,6 +4,7 @@ import { asUntypedAdmin } from "@/shared/db/supabase/untyped-tables";
 import { apiError, apiOk } from "@/modules/core/lib/http";
 import { getCurrentTenantId, isCurrentUserTenantAdmin } from "@/modules/core/lib/tenant";
 import { comLogDoRobo } from "@/modules/agent/lib/governance";
+import { finalizePurchaseOrderReceive } from "@/modules/compras/lib/purchasing/purchase-order-receive-finalize";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
@@ -11,13 +12,19 @@ export const maxDuration = 60;
 
 /**
  * Histórico de compras por item — SOMENTE LEITURA (13/12/2026, pedido do Helder para o Comprador).
- * Autorização: Bearer AGENT_API_KEY, ou sessão de administrador. Não há POST/PATCH/DELETE nesta rota.
+ * Autorização: Bearer AGENT_API_KEY, ou sessão de administrador.
  *
  * GET ?item=MP-B00-015        → código do produto (contém) ou texto na descrição/nome do item
  *     [&limite=50]            → máximo de linhas (1–200, padrão 50)
  *     [&sugestoes=1]          → inclui PCs/itens de sugestão (padrão: só pedidos reais)
  * Resposta: linhas de PC (mais recentes primeiro) com fornecedor (nome, razão social, contato, e-mail,
  * telefone, CNPJ), nº do PC, data, status, quantidade, unidade, preço unitário, total e quantidade recebida.
+ *
+ * POST (14/12/2026, pedido do Helder — o que ele fala da produção vira dado no ERP):
+ *   {"acao":"receber","pc":"60/2026","aguardando_nf":true,"data_chegada":"AAAA-MM-DD"?}
+ *       → mesmo recebimento da tela (Registrar chegada do material): estoque entra; conta fica em previsão até a NF.
+ *         Com NF: {"acao":"receber","pc":"…","nf_numero":"…","nf_data":"AAAA-MM-DD","nf_valor"?:n}.
+ *   {"acao":"previsao","pc":"64/2026","previsao":"AAAA-MM-DD"} → muda a previsão de entrega do PC (não recebido).
  */
 
 type Admin = ReturnType<typeof createSupabaseAdminClient>;
@@ -159,4 +166,92 @@ async function getHandler(request: NextRequest): Promise<NextResponse> {
   return apiOk({ busca: q, produtos: produtos.slice(0, 20).map((p) => ({ codigo: p.code, nome: p.name })), total_linhas: linhas.length, linhas, texto });
 }
 
+async function postHandler(request: NextRequest): Promise<NextResponse> {
+  const admin = createSupabaseAdminClient();
+  const tenant = await resolveTenant(request, admin);
+  if (tenant instanceof NextResponse) return tenant;
+  const db = asUntypedAdmin(admin);
+
+  const b = ((await request.json().catch(() => null)) ?? {}) as Record<string, unknown>;
+  const acao = String(b.acao ?? "");
+  const numero = String(b.pc ?? "").trim();
+  if (!numero) return apiError("Informe pc (ex.: 60/2026).", 400);
+  const iso = (v: unknown) => {
+    const d = String(v ?? "").slice(0, 10);
+    return /^\d{4}-\d{2}-\d{2}$/.test(d) ? d : null;
+  };
+  const hoje = new Date().toLocaleDateString("en-CA", { timeZone: "America/Sao_Paulo" });
+
+  const { data: pcs, error } = await db
+    .from("purchase_orders")
+    .select("id, po_number, status, order_date, expected_delivery, actual_delivery")
+    .eq("tenant_id", tenant)
+    .eq("is_suggestion", false)
+    .eq("po_number", numero)
+    .limit(2);
+  if (error) return apiError("Erro ao buscar o PC", 500, error.message);
+  if (!pcs?.length) return apiError(`PC ${numero} não encontrado.`, 404);
+  if (pcs.length > 1) return apiError(`Mais de um PC com o número ${numero}.`, 409);
+  const pc = pcs[0] as { id: string; po_number: string; status: string; order_date: string | null; expected_delivery: string | null };
+  if (pc.status === "cancelled") return apiError(`PC ${numero} está cancelado.`, 400);
+
+  if (acao === "previsao") {
+    const d = iso(b.previsao);
+    if (!d) return apiError("previsao inválida (AAAA-MM-DD).", 400);
+    if (pc.status === "received") return apiError(`PC ${numero} já foi recebido.`, 409);
+    const { error: e } = await db
+      .from("purchase_orders")
+      .update({ expected_delivery: d })
+      .eq("id", pc.id)
+      .eq("tenant_id", tenant);
+    if (e) return apiError("Erro ao gravar a previsão", 500, e.message);
+    return apiOk({ pc: numero, previsao_anterior: pc.expected_delivery, previsao: d });
+  }
+
+  if (acao === "receber") {
+    if (pc.status === "received") return apiError(`PC ${numero} já foi recebido.`, 409);
+    if (pc.status === "draft") return apiError(`PC ${numero} ainda é rascunho: envie/aprove o PC antes de receber.`, 400);
+    const aguardandoNf = b.aguardando_nf === true;
+    const nfData = b.nf_data ? iso(b.nf_data) : null;
+    if (b.nf_data && !nfData) return apiError("nf_data inválida (AAAA-MM-DD).", 400);
+    const nfNumero = b.nf_numero ? String(b.nf_numero).slice(0, 40) : null;
+    if (aguardandoNf && (nfData || nfNumero)) return apiError("Informe aguardando_nf OU os dados da NF, não os dois.", 400);
+    if (!aguardandoNf && !(nfData && nfNumero)) return apiError("Informe aguardando_nf:true ou nf_numero + nf_data.", 400);
+    let nfValor: number | null = null;
+    if (b.nf_valor !== undefined && b.nf_valor !== null && b.nf_valor !== "") {
+      nfValor = Number(b.nf_valor);
+      if (!Number.isFinite(nfValor) || nfValor < 0) return apiError("nf_valor inválido", 400);
+    }
+    let chegada: string | null = null;
+    if (b.data_chegada) {
+      chegada = iso(b.data_chegada);
+      if (!chegada || chegada > hoje || chegada < String(pc.order_date ?? "")) {
+        return apiError("data_chegada inválida (AAAA-MM-DD, entre o pedido e hoje).", 400);
+      }
+    }
+    try {
+      const { receive, payablesBaseDate, payablesConfirmed } = await finalizePurchaseOrderReceive(admin, tenant, pc.id, {
+        awaitingInvoice: aguardandoNf,
+        materialArrivalDate: chegada ?? undefined,
+        invoiceIssueDate: nfData ?? undefined,
+        invoiceNumber: nfNumero,
+        invoiceAmount: nfValor,
+      });
+      return apiOk({
+        pc: numero,
+        recebido: true,
+        data_chegada: chegada,
+        nf_status: aguardandoNf ? "aguardando" : "lancada",
+        receive,
+        payables: { baseDate: payablesBaseDate, confirmed: payablesConfirmed, forecast: aguardandoNf },
+      });
+    } catch (err) {
+      return apiError(err instanceof Error ? err.message : "Erro ao processar recebimento.", 500);
+    }
+  }
+
+  return apiError('acao inválida: use "receber" ou "previsao".', 400);
+}
+
 export const GET = comLogDoRobo("compras", "comprador", getHandler);
+export const POST = comLogDoRobo("compras", "comprador", postHandler);
