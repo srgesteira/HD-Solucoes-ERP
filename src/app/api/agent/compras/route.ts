@@ -25,6 +25,8 @@ export const maxDuration = 300;
  *       → mesmo recebimento da tela (Registrar chegada do material): estoque entra; conta fica em previsão até a NF.
  *         Com NF: {"acao":"receber","pc":"…","nf_numero":"…","nf_data":"AAAA-MM-DD","nf_valor"?:n}.
  *   {"acao":"previsao","pc":"64/2026","previsao":"AAAA-MM-DD"} → muda a previsão de entrega do PC (não recebido).
+ *   {"acao":"confirmar","pc":"65/2026","previsao"?:"AAAA-MM-DD"} (15/12/2026) → fornecedor confirmou o pedido:
+ *       status enviado → confirmado (para a cobrança "recebeu meu pedido?"); previsão opcional junto.
  */
 
 type Admin = ReturnType<typeof createSupabaseAdminClient>;
@@ -194,6 +196,19 @@ async function postHandler(request: NextRequest): Promise<NextResponse> {
   if (pcs.length > 1) return apiError(`Mais de um PC com o número ${numero}.`, 409);
   const pc = pcs[0] as { id: string; po_number: string; status: string; order_date: string | null; expected_delivery: string | null };
   if (pc.status === "cancelled") return apiError(`PC ${numero} está cancelado.`, 400);
+
+  if (acao === "confirmar") {
+    if (pc.status !== "sent") return apiError(`PC ${numero} está "${pc.status}": só PC enviado pode ser confirmado.`, 409);
+    const d = b.previsao ? iso(b.previsao) : null;
+    if (b.previsao && !d) return apiError("previsao inválida (AAAA-MM-DD).", 400);
+    const { error: e } = await db
+      .from("purchase_orders")
+      .update(d ? { status: "confirmed", expected_delivery: d } : { status: "confirmed" })
+      .eq("id", pc.id)
+      .eq("tenant_id", tenant);
+    if (e) return apiError("Erro ao confirmar o PC", 500, e.message);
+    return apiOk({ pc: numero, status: "confirmed", previsao: d ?? pc.expected_delivery });
+  }
 
   if (acao === "previsao") {
     const d = iso(b.previsao);
