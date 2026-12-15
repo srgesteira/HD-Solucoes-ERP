@@ -4,7 +4,7 @@ import { apiError } from "@/modules/core/lib/http";
 import { getCurrentTenantId, isCurrentUserTenantAdmin } from "@/modules/core/lib/tenant";
 import { loadTenantMailConfig } from "@/shared/utils/email/load-tenant-mail-config";
 import { listMessages, readMessage, searchMessages, sendMessage } from "@/modules/agent/lib/zoho-mailbox";
-import { formatarAnexos, guardarAnexos } from "@/modules/agent/lib/email-anexos";
+import { anexoBruto, formatarAnexos, guardarAnexos } from "@/modules/agent/lib/email-anexos";
 import { asUntypedAdmin } from "@/shared/db/supabase/untyped-tables";
 
 import { authenticateAgent, comLogDoRobo, travaEfeitoExternoDoRobo } from "@/modules/agent/lib/governance";
@@ -20,6 +20,7 @@ export const maxDuration = 60;
  * GET  ?op=list&folder=inbox|sent&days=2&limit=30
  * GET  ?op=search&q=texto&limit=10
  * GET  ?op=read&folder=inbox&uid=123[&full=1]
+ * GET  ?op=anexo_bruto&folder=inbox&uid=123&indice=1  → os bytes do anexo (imagem/PDF) para salvar e abrir (15/12/2026)
  * GET  ?op=anexos&folder=inbox&uid=123[&evento=87]  → baixa os anexos, guarda (Storage + email_anexos) e devolve o texto (PDF/CSV/TXT)
  * POST { to:[], cc?:[], subject?, text, reply?:{folder,uid} }  → envia e guarda em Enviados
  * Só administradores (sessão), Bearer AGENT_API_KEY ou token de robô (hdr_).
@@ -72,6 +73,16 @@ async function getHandler(request: NextRequest) {
       const uid = Number(sp.get("uid"));
       if (!uid) return text("Informe uid.", 400);
       return text(await readMessage(cfg, sp.get("folder") ?? "inbox", uid, sp.get("full") === "1"));
+    }
+    if (op === "anexo_bruto") {
+      const uid = Number(sp.get("uid"));
+      const indice = Number(sp.get("indice"));
+      if (!uid || !indice) return text("Informe uid e indice.", 400);
+      const a = await anexoBruto(cfg, sp.get("folder") ?? "inbox", uid, indice);
+      if (!a) return text("Anexo não encontrado.", 404);
+      return new NextResponse(new Uint8Array(a.conteudo), {
+        headers: { "Content-Type": a.tipo, "Content-Disposition": `inline; filename="${encodeURIComponent(a.nome)}"` },
+      });
     }
     if (op === "anexos") {
       const uid = Number(sp.get("uid"));

@@ -43,7 +43,13 @@ async function baixar(cfg: OutboundMailConfig, pasta: string, uid: number) {
       if (!msg || !msg.source) return null;
       const p = await simpleParser(msg.source);
       const anexos: AnexoBruto[] = (p.attachments ?? [])
-        .filter((a) => a.contentDisposition !== "inline" || /pdf|sheet|excel|csv/i.test(a.contentType ?? ""))
+        // 15/12/2026: imagem colada no corpo (ex.: listagem da Monvizo como print) também conta, se >= 20 KB (logos ficam de fora)
+        .filter(
+          (a) =>
+            a.contentDisposition !== "inline" ||
+            /pdf|sheet|excel|csv/i.test(a.contentType ?? "") ||
+            (/^image\/|octet-stream/i.test(a.contentType ?? "") && (a.size ?? a.content?.length ?? 0) >= 20_000)
+        )
         .map((a, i) => ({
           indice: i + 1,
           nome: (a.filename ?? `anexo-${i + 1}`).replace(/[\\/:*?"<>|]+/g, "_").slice(0, 150),
@@ -63,6 +69,12 @@ async function baixar(cfg: OutboundMailConfig, pasta: string, uid: number) {
   } finally {
     await c.logout().catch(() => undefined);
   }
+}
+
+/** Um anexo em bytes (para a HD Central ver imagem/arquivo): op=anexo_bruto. */
+export async function anexoBruto(cfg: OutboundMailConfig, pasta: string, uid: number, indice: number) {
+  const m = await baixar(cfg, pasta, uid);
+  return m?.anexos.find((a) => a.indice === indice) ?? null;
 }
 
 /**
