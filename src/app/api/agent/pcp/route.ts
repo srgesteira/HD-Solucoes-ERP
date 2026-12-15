@@ -15,10 +15,14 @@ export const maxDuration = 60;
  * Robô PCP — acompanha prazo de cada pedido de venda aberto.
  * Autorização: Bearer AGENT_API_KEY, ou sessão de administrador.
  *
+ * Item 4 do fluxo (15/12/2026): o PCP PROPÕE a data de montagem = 1º dia útil depois que o material chega
+ *   (+ pintura, se houver), pronto no dia útil seguinte. Sem `montagem=` no plano → alerta "PROPOR MONTAGEM"
+ *   para a HD Central perguntar ao Helder; resposta → POST { pv, montagem, pronto }.
+ *   Montagem gravada e material passou a chegar depois dela → alerta "REMARCAR MONTAGEM".
  * GET  [?pv=21]  → para cada PV aberto: prazo, compras ligadas (previsão, confirmação, atraso),
  *                  plano de produção, previsão de pronto e alertas. Sem alterar nada.
  *                  `?so_alertas=1` devolve só os PVs com alerta (é o que o n8n usa às 7h30).
- * POST { pv, etapa?, pronto?, solda?, pintura?, pcs?, nota?, entrega? } → grava/atualiza o plano do PV.
+ * POST { pv, etapa?, montagem?, pronto?, solda?, pintura?, pcs?, nota?, entrega? } → grava/atualiza o plano do PV.
  *   entrega (14/12/2026): como o pedido pronto sai — fob_avisado (e-mail "disponível para retirada" enviado),
  *   retirada_agendada, transporte_hd (Helder arranjou o transporte), entregue. Vazio = ainda combinar.
  *
@@ -63,6 +67,16 @@ const isUtil = (iso: string) => {
   const w = new Date(`${iso}T12:00:00Z`).getUTCDay();
   return w !== 0 && w !== 6 && !FERIADOS.has(iso);
 };
+/** n-ésimo dia útil depois de `iso` (n >= 1). */
+function addUteis(iso: string, n: number): string {
+  let d = iso;
+  let k = 0;
+  while (k < n) {
+    d = addDays(d, 1);
+    if (isUtil(d)) k++;
+  }
+  return d;
+}
 /** Dias úteis de `de` (exclusive) até `ate` (inclusive); negativo se `ate` < `de`. */
 function uteisEntre(de: string, ate: string): number {
   if (ate === de) return 0;
@@ -97,6 +111,7 @@ const ANTES_DA_PINTURA = new Set(["planejar", "compra", "chapa", "solda", "pintu
 
 type Plano = {
   etapa?: string;
+  montagem?: string;
   pronto?: string;
   solda?: boolean;
   pintura?: boolean;
@@ -120,6 +135,7 @@ function lerPlano(txt: string | null | undefined): Plano | null {
     const [, k, v] = m;
     if (k === "etapa") p.etapa = v;
     else if (k === "pronto" && isoOk(v)) p.pronto = v;
+    else if (k === "montagem" && isoOk(v)) p.montagem = v;
     else if (k === "solda") p.solda = v === "sim";
     else if (k === "pintura") p.pintura = v === "sim";
     else if (k === "entrega") p.entrega = v;
@@ -132,6 +148,7 @@ function lerPlano(txt: string | null | undefined): Plano | null {
 function escreverPlano(p: Plano): string {
   const partes = ["PCP"];
   if (p.etapa) partes.push(`etapa=${p.etapa}`);
+  if (p.montagem) partes.push(`montagem=${p.montagem}`);
   if (p.pronto) partes.push(`pronto=${p.pronto}`);
   if (p.solda !== undefined) partes.push(`solda=${p.solda ? "sim" : "nao"}`);
   if (p.pintura !== undefined) partes.push(`pintura=${p.pintura ? "sim" : "nao"}`);
@@ -291,6 +308,10 @@ async function analisar(admin: Admin, tenant: string, lista: PV[]) {
     let pronto: string | null = plano?.pronto ?? null;
     let base = "plano";
     const pendentes = compras.filter((c) => !c.recebido);
+    if (!pronto && plano?.montagem) {
+      pronto = addUteis(plano.montagem, 1);
+      base = "montagem";
+    }
     if (!pronto && compras.length) {
       const ultima = pendentes.map((c) => c.previsao).filter((d): d is string => !!d).sort().pop() ?? hoje;
       const chegada = ultima < hoje ? hoje : ultima;
@@ -300,6 +321,26 @@ async function analisar(admin: Admin, tenant: string, lista: PV[]) {
     const entrega = pv.expected_delivery;
     const folga = entrega && pronto ? diff(entrega, pronto) : null;
     const etapa = plano?.etapa ?? (compras.length ? (pendentes.length ? "compra" : "montagem") : "planejar");
+
+    // Item 4 — proposta de montagem: material chega X (+ pintura) → monta no 1º dia útil seguinte, pronto no próximo.
+    const ANTES_DA_MONTAGEM = ["compra", "chapa", "solda", "pintura", "montagem"];
+    let proposta: { material: string | null; montagem: string; pronto: string; folga_uteis: number | null } | null = null;
+    if (compras.length && ANTES_DA_MONTAGEM.includes(etapa) && pendentes.every((c) => !!c.previsao)) {
+      const chegou = pendentes.map((c) => c.previsao as string).sort().pop() ?? null;
+      let baseMont = chegou && chegou > hoje ? chegou : hoje;
+      if (plano?.pintura && ANTES_DA_PINTURA.has(etapa)) baseMont = addUteis(baseMont, prazos.pintura);
+      const montagem = addUteis(baseMont, 1);
+      const prontoP = addUteis(montagem, 1);
+      proposta = { material: chegou, montagem, pronto: prontoP, folga_uteis: entrega ? uteisEntre(prontoP, entrega) : null };
+      if (!plano?.montagem && etapa !== "montagem")
+        alertas.push(
+          `PROPOR MONTAGEM: material ${chegou ? `chega ${br(chegou)}` : "já está aqui"}${plano?.pintura ? " + pintura" : ""} → montar ${br(montagem)}, pronto ${br(prontoP)}` +
+            (entrega ? ` (entrega ${br(entrega)}, folga ${proposta.folga_uteis} d.u.)` : "") +
+            ". Perguntar ao Helder e gravar POST pcp {pv, montagem, pronto}."
+        );
+      else if (plano?.montagem && plano.montagem < montagem && etapa !== "montagem")
+        alertas.push(`REMARCAR MONTAGEM: combinada ${br(plano.montagem)}, mas o material só permite ${br(montagem)} (pronto ${br(prontoP)}). Avisar o Helder.`);
+    }
 
     if (!entrega) alertas.push("Pedido sem data de entrega.");
     if (!plano && !compras.length && pv.status === "confirmed")
@@ -355,6 +396,8 @@ async function analisar(admin: Admin, tenant: string, lista: PV[]) {
       dias_para_entrega: entrega ? diff(entrega, hoje) : null,
       etapa,
       plano,
+      montagem: plano?.montagem ?? null,
+      proposta_montagem: proposta,
       previsao_pronto: pronto,
       previsao_base: pronto ? base : null,
       folga_dias: folga,
@@ -416,6 +459,11 @@ async function postHandler(request: NextRequest) {
     const e = String(b.etapa).toLowerCase();
     if (!(ETAPAS as readonly string[]).includes(e)) return apiError(`etapa deve ser: ${ETAPAS.join(", ")}.`, 400);
     plano.etapa = e;
+  }
+  if (b.montagem !== undefined) {
+    if (b.montagem === null || b.montagem === "") delete plano.montagem;
+    else if (isoOk(b.montagem)) plano.montagem = String(b.montagem);
+    else return apiError("montagem deve ser AAAA-MM-DD.", 400);
   }
   if (b.pronto !== undefined) {
     if (b.pronto === null || b.pronto === "") delete plano.pronto;
