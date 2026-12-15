@@ -1,3 +1,4 @@
+import { registerPurchaseOrderInvoice } from "@/modules/compras/lib/purchasing/purchase-payables";
 import { NextRequest, NextResponse } from "next/server";
 import { createSupabaseAdminClient } from "@/shared/db/supabase/admin";
 import { asUntypedAdmin } from "@/shared/db/supabase/untyped-tables";
@@ -25,6 +26,9 @@ export const maxDuration = 300;
  *       → mesmo recebimento da tela (Registrar chegada do material): estoque entra; conta fica em previsão até a NF.
  *         Com NF: {"acao":"receber","pc":"…","nf_numero":"…","nf_data":"AAAA-MM-DD","nf_valor"?:n}.
  *   {"acao":"previsao","pc":"64/2026","previsao":"AAAA-MM-DD"} → muda a previsão de entrega do PC (não recebido).
+ *   {"acao":"nf","pc":"57/2026","nf_numero":"026806","nf_data":"AAAA-MM-DD","nf_valor":462.53,"parcelas"?:[{vencimento,valor}]}
+ *       (15/12/2026) → lança/corrige a NF de um PC já recebido (mesma regra da tela: a conta vira real com o valor
+ *       e o vencimento da nota; parcela já paga não muda). Devolve as contas do PC depois.
  *   {"acao":"confirmar","pc":"65/2026","previsao"?:"AAAA-MM-DD"} (15/12/2026) → fornecedor confirmou o pedido:
  *       status enviado → confirmado (para a cobrança "recebeu meu pedido?"); previsão opcional junto.
  */
@@ -197,6 +201,41 @@ async function postHandler(request: NextRequest): Promise<NextResponse> {
   const pc = pcs[0] as { id: string; po_number: string; status: string; order_date: string | null; expected_delivery: string | null };
   if (pc.status === "cancelled") return apiError(`PC ${numero} está cancelado.`, 400);
 
+  if (acao === "nf") {
+    if (pc.status !== "received") return apiError(`PC ${numero} não está recebido: use acao "receber" com a NF.`, 409);
+    const nfNumero = String(b.nf_numero ?? "").trim().slice(0, 40);
+    const nfData = iso(b.nf_data);
+    if (!nfNumero || !nfData) return apiError("Informe nf_numero e nf_data (AAAA-MM-DD).", 400);
+    const nfValor = b.nf_valor === undefined || b.nf_valor === null || b.nf_valor === "" ? null : Number(b.nf_valor);
+    if (nfValor !== null && (!Number.isFinite(nfValor) || nfValor < 0)) return apiError("nf_valor inválido", 400);
+    let parcelas: Array<{ vencimento: string; valor: number }> | undefined;
+    if (Array.isArray(b.parcelas) && b.parcelas.length) {
+      parcelas = [];
+      for (const raw of b.parcelas as Array<Record<string, unknown>>) {
+        const v = iso(raw?.vencimento);
+        const valor = Number(raw?.valor);
+        if (!v || !Number.isFinite(valor) || valor <= 0) return apiError("Parcela inválida: {vencimento: AAAA-MM-DD, valor > 0}.", 400);
+        parcelas.push({ vencimento: v, valor });
+      }
+    }
+    try {
+      const res = await registerPurchaseOrderInvoice(admin, tenant, pc.id, {
+        nf_numero: nfNumero,
+        nf_data: nfData,
+        nf_valor: nfValor,
+        parcelas,
+      });
+      const { data: contas } = await db
+        .from("accounts_payable")
+        .select("id, description, original_amount, current_amount, due_date, status, is_forecast, source_kind")
+        .eq("tenant_id", tenant)
+        .eq("purchase_order_id", pc.id);
+      return apiOk({ pc: numero, nf_status: "lancada", resultado: res, contas: contas ?? [] });
+    } catch (e) {
+      return apiError(e instanceof Error ? e.message : "Erro ao lançar NF", 500);
+    }
+  }
+
   if (acao === "confirmar") {
     if (pc.status !== "sent") return apiError(`PC ${numero} está "${pc.status}": só PC enviado pode ser confirmado.`, 409);
     const d = b.previsao ? iso(b.previsao) : null;
@@ -265,7 +304,7 @@ async function postHandler(request: NextRequest): Promise<NextResponse> {
     }
   }
 
-  return apiError('acao inválida: use "receber" ou "previsao".', 400);
+  return apiError('acao inválida: use receber, previsao, confirmar ou nf.', 400);
 }
 
 export const GET = comLogDoRobo("compras", "comprador", getHandler);
