@@ -258,6 +258,26 @@ async function getHandler(request: NextRequest) {
       g.custo_estimado += custo * f.shortage;
       grupos.set(fid, g);
     }
+    // Item 3 do fluxo (15/12/2026): COMO se compra de cada fornecedor (retira, WhatsApp, e-mail, Mercado Livre...).
+    // Regra no banco de aprendizado do comprador, contexto como_compra:<fornecedor_id>, gravada via
+    // POST /api/learning {robo:"comprador", contexto, pergunta, resposta:{canal, contato?, link?, obs?}}.
+    const comoCompra = new Map<string, Record<string, unknown>>();
+    const fids = [...grupos.keys()].filter(Boolean);
+    if (fids.length) {
+      const { data: comp } = await db.from("agents").select("id").eq("tenant_id", tenant).eq("slug", "comprador").maybeSingle();
+      if (comp?.id) {
+        const { data: regras } = await db
+          .from("robot_learning")
+          .select("context, approved_answer")
+          .eq("tenant_id", tenant)
+          .eq("agent_id", comp.id)
+          .gt("last_confirmed_at", limiteValidade())
+          .in("context", fids.map((id) => `como_compra:${id}`));
+        for (const r of (regras ?? []) as Array<{ context: string; approved_answer: Record<string, unknown> | null }>) {
+          if (r.approved_answer) comoCompra.set(r.context.slice("como_compra:".length), r.approved_answer);
+        }
+      }
+    }
     return apiOk({
       pv: so.order_number,
       cliente: so.client_name,
@@ -267,6 +287,8 @@ async function getHandler(request: NextRequest) {
       comprar: [...grupos.entries()].map(([fornecedor_id, g]) => ({
         fornecedor_id: fornecedor_id || null,
         ...g,
+        como_compra: comoCompra.get(fornecedor_id) ?? null,
+        perguntar_como_compra: !comoCompra.has(fornecedor_id),
         custo_estimado: Math.round(g.custo_estimado * 100) / 100,
       })),
       requisicoes: abertas.map((a) => ({
