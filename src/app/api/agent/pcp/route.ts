@@ -327,9 +327,11 @@ async function analisar(admin: Admin, tenant: string, lista: PV[]) {
     let proposta: { material: string | null; montagem: string; pronto: string; folga_uteis: number | null } | null = null;
     if (compras.length && ANTES_DA_MONTAGEM.includes(etapa) && pendentes.every((c) => !!c.previsao)) {
       const chegou = pendentes.map((c) => c.previsao as string).sort().pop() ?? null;
-      let baseMont = chegou && chegou > hoje ? chegou : hoje;
-      if (plano?.pintura && ANTES_DA_PINTURA.has(etapa)) baseMont = addUteis(baseMont, prazos.pintura);
-      const montagem = addUteis(baseMont, 1);
+      // 15/12: a pintura corre a partir de hoje (depois da solda), em paralelo com a compra que falta
+      // (ex.: borracha só entra na montagem); material já aqui e sem pintura → monta hoje.
+      const fimPintura = plano?.pintura && ANTES_DA_PINTURA.has(etapa) ? addUteis(hoje, prazos.pintura) : null;
+      const pronto_para = [chegou && chegou > hoje ? chegou : null, fimPintura].filter((d): d is string => !!d).sort().pop() ?? null;
+      const montagem = pronto_para ? addUteis(pronto_para, 1) : isUtil(hoje) ? hoje : addUteis(hoje, 1);
       const prontoP = addUteis(montagem, 1);
       proposta = { material: chegou, montagem, pronto: prontoP, folga_uteis: entrega ? uteisEntre(prontoP, entrega) : null };
       if (!plano?.montagem && etapa !== "montagem")
@@ -347,7 +349,7 @@ async function analisar(admin: Admin, tenant: string, lista: PV[]) {
       alertas.push("Pedido sem plano: alinhar com o Helder o que compra, se tem solda/pintura e quando fica pronto.");
     if (folga !== null && folga < 0) alertas.push(`RISCO: previsão de pronto ${br(pronto)} passa da entrega ${br(entrega)} (${-folga} dia(s)).`);
     else if (folga !== null && folga <= 1 && etapa !== "pronto") alertas.push(`Apertado: pronto ${br(pronto)} para entrega ${br(entrega)}.`);
-    if (entrega && entrega < hoje) alertas.push(`ATRASADO: entrega era ${br(entrega)}.`);
+    if (entrega && entrega < hoje && etapa !== "expedido") alertas.push(`ATRASADO: entrega era ${br(entrega)}.`);
     else if (entrega && diff(entrega, hoje) <= 3 && etapa !== "pronto" && etapa !== "expedido")
       alertas.push(`Entrega em ${diff(entrega, hoje)} dia(s) e etapa ainda é "${etapa}".`);
     if (etapa === "pronto" && !plano?.entrega)
@@ -358,7 +360,8 @@ async function analisar(admin: Admin, tenant: string, lista: PV[]) {
     const acoPendente = pendentes.some((c) => /l[ií]der/i.test(c.fornecedor));
     const chegadaCompras = pendentesSemAco.map((c) => c.previsao).filter((d): d is string => !!d).sort().pop() ?? null;
     const diasCompra = chegadaCompras ? Math.max(0, uteisEntre(hoje, chegadaCompras)) : 0;
-    const diasAco = ANTES_DA_CHAPA.has(etapa)
+    const acoRecebido = compras.some((c) => /l[ií]der/i.test(c.fornecedor) && c.recebido);
+    const diasAco = ANTES_DA_CHAPA.has(etapa) && !(acoRecebido && !acoPendente)
       ? acoPendente
         ? Math.max(0, uteisEntre(hoje, pendentes.filter((c) => /l[ií]der/i.test(c.fornecedor)).map((c) => c.previsao ?? hoje).sort().pop() ?? hoje))
         : plano?.solda
