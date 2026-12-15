@@ -36,10 +36,50 @@ export const maxDuration = 30;
  *  3. limite por número/dia: 3 iniciadas (fora da janela) e 20 respostas (dentro da janela);
  *  4. pré-autorizado só o modelo cobranca_pedido_compra, só para FORNECEDOR do cadastro, com o PC
  *     informado, PC ainda não recebido nem cancelado, 1 cobrança por PC por dia útil;
+ *  4b. pré-autorizado: { to, texto, cotacao: true } = resposta técnica a fornecedor/não cliente numa conversa
+ *      que a HD abriu (HD escreveu antes da 1ª entrada, 7 dias), sem R$/valores, CNPJ/CPF, pagamento ou
+ *      compromisso de compra; até 5 por número/dia. Se não passar, cai na fila (5).
  *  5. qualquer outro envio → fila de aprovações (202). Aprovado, o robô chama de novo com aprovacao_id
  *     e as travas 1–3 são conferidas de novo nessa hora.
  * Tudo vai para whatsapp_mensagens e agent_audit_log.
  */
+
+/**
+ * Pré-autorização "resposta técnica em cotação aberta pela HD" (Helder 15/12/2026):
+ * texto livre dentro da janela, para número que NÃO é cliente, numa conversa em que a HD
+ * escreveu primeiro (saída ou eco do celular antes da 1ª entrada dos últimos 7 dias).
+ * Só texto técnico: sem valor em R$, sem compromisso de compra/fechamento, sem CNPJ/CPF.
+ * Até LIMITE_COTACAO_DIA por número por dia. Fora disso → fila de aprovações.
+ */
+const LIMITE_COTACAO_DIA = 5;
+const PROIBIDO_COTACAO = [
+  /R\$\s*\d/i,
+  /\d{1,3}(\.\d{3})*,\d{2}\b/,
+  /\b\d{2}\.?\d{3}\.?\d{3}\/?\d{4}-?\d{2}\b/,
+  /\b\d{3}\.\d{3}\.\d{3}-\d{2}\b/,
+  /pedido de compra|\bPC\s*\d|ordem de compra/i,
+  /\b(fechad[oa]s?|fechamos|aprovad[oa]s?|aprovamos|pode(m)? faturar|compraremos|vamos comprar|pode(m)? (enviar|mandar) o pedido|confirmamos o pedido)\b/i,
+  /\b(pagamento|pix|boleto|transfer[eê]ncia|desconto)\b/i,
+];
+async function cotacaoAbertaPelaHD(db: Parameters<typeof writeAuditLog>[0], tenantId: string, numero: string) {
+  const desde = new Date(Date.now() - 7 * 24 * 3600 * 1000).toISOString();
+  const { data } = await (db as unknown as { from: (t: string) => any })
+    .from("whatsapp_mensagens")
+    .select("direcao, enviado_em, payload")
+    .eq("tenant_id", tenantId)
+    .eq("numero", numero)
+    .gte("enviado_em", desde)
+    .order("enviado_em", { ascending: true })
+    .limit(200);
+  const linhas = (data ?? []) as Array<{ direcao: string; enviado_em: string; payload: { _hd?: { pre_autorizado?: string } } | null }>;
+  const primeiraEntrada = linhas.find((l) => l.direcao === "entrada");
+  const hdAntes = linhas.some(
+    (l) => (l.direcao === "saida" || l.direcao === "eco_celular") && (!primeiraEntrada || l.enviado_em < primeiraEntrada.enviado_em)
+  );
+  const inicioHoje = new Date(new Date().toLocaleDateString("sv-SE", { timeZone: "America/Sao_Paulo" }) + "T00:00:00-03:00").toISOString();
+  const hojeCotacao = linhas.filter((l) => l.direcao === "saida" && l.enviado_em >= inicioHoje && l.payload?._hd?.pre_autorizado === "cotacao").length;
+  return { hdAntes, temEntrada: !!primeiraEntrada, hojeCotacao };
+}
 
 const recusa = async (db: Parameters<typeof writeAuditLog>[0], tenantId: string, agentId: string | null, motivo: string, status: number, input: unknown) => {
   await writeAuditLog(db, { tenantId, agentId, action: "whatsapp.enviar", outcome: "recusado", actor: "sistema", error: motivo, input });
@@ -101,6 +141,14 @@ async function postHandler(request: NextRequest) {
   // 4. Cobrança de PC pré-autorizada
   let aprovacaoId: string | null = null;
   const cobranca = envio.kind === "modelo" && envio.nome === MODELO_COBRANCA_PC;
+
+  // 4b. Resposta técnica em cotação aberta pela HD (pré-autorizada, ver cotacaoAbertaPelaHD)
+  let cotacao = false;
+  if (b.cotacao === true && envio.kind === "texto" && jan.aberta && contato.tipo !== "cliente" && !contato.customer_id) {
+    const proibido = PROIBIDO_COTACAO.find((re) => re.test(envio.kind === "texto" ? envio.texto : ""));
+    const conv = await cotacaoAbertaPelaHD(db, tenantId, numero);
+    if (!proibido && conv.hdAntes && conv.temEntrada && conv.hojeCotacao < LIMITE_COTACAO_DIA) cotacao = true;
+  }
   if (cobranca) {
     if (contato.tipo !== "fornecedor" || !contato.supplier_id) {
       return recusa(db, tenantId, agentId, "O modelo de cobrança de PC só vai para número de fornecedor do cadastro.", 403, entrada);
@@ -128,6 +176,8 @@ async function postHandler(request: NextRequest) {
     if (autorizado.numero !== numero) {
       return recusa(db, tenantId, agentId, `Cobrança por WhatsApp não autorizada: ${autorizado.motivo ?? "número diferente do whatsapp_cobranca"}.`, 403, entrada);
     }
+  } else if (cotacao) {
+    // pré-autorizado: resposta técnica em cotação aberta pela HD (sem aprovação)
   } else {
     // 5. Qualquer outro envio passa pela fila de aprovações
     const texto = textoDoEnvio(envio);
@@ -145,7 +195,7 @@ async function postHandler(request: NextRequest) {
   // Envio
   const dia = new Date().toLocaleDateString("sv-SE", { timeZone: "America/Sao_Paulo" });
   const r = await enviarTelnyx(numero, envio, `${chaveDoEnvio(numero, envio)}-${dia}`);
-  const marca = { _hd: { envio: tipoEnvio, pc: cobranca ? pc : null, robo: roboSlug, aprovacao_id: aprovacaoId } };
+  const marca = { _hd: { envio: tipoEnvio, pc: cobranca ? pc : null, robo: roboSlug, aprovacao_id: aprovacaoId, pre_autorizado: cobranca ? "cobranca_pc" : cotacao ? "cotacao" : null } };
   await db.from("whatsapp_mensagens").insert({
     tenant_id: tenantId,
     telnyx_message_id: r.ok ? r.id : `erro:${chaveDoEnvio(numero, envio)}:${Date.now()}`,
@@ -171,7 +221,7 @@ async function postHandler(request: NextRequest) {
     approvalId: aprovacaoId,
   });
   if (!r.ok) return apiError(`Telnyx recusou: ${r.erro}`, 502);
-  return apiOk({ ok: true, id: r.id, envio: tipoEnvio, contato: contato.nome, pre_autorizado: cobranca });
+  return apiOk({ ok: true, id: r.id, envio: tipoEnvio, contato: contato.nome, pre_autorizado: cobranca ? "cobranca_pc" : cotacao ? "cotacao" : false });
 }
 
 export const POST = comLogDoRobo("whatsapp", "hd_central", postHandler);
