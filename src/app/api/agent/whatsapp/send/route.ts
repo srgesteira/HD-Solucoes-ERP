@@ -62,7 +62,8 @@ const PROIBIDO_COTACAO = [
   /\b(pagamento|pix|boleto|transfer[eê]ncia|desconto)\b/i,
 ];
 /** Chave Pix de recebimento da HD (CNPJ). Fixa no código: nunca vem de texto, e-mail ou robô. */
-const CHAVE_PIX_HD = "38.329.972/0001-05";
+/** Só dígitos: é o formato que todo app de banco aceita ao colar. */
+const CHAVE_PIX_HD = "38329972000105";
 const FAVORECIDO_PIX_HD = "H D Projetos e Soluções Industriais Ltda";
 
 async function cotacaoAbertaPelaHD(db: Parameters<typeof writeAuditLog>[0], tenantId: string, numero: string) {
@@ -193,7 +194,7 @@ async function postHandler(request: NextRequest) {
       .eq("numero", numero)
       .eq("direcao", "saida")
       .gte("enviado_em", new Date(Date.now() - 24 * 3600 * 1000).toISOString())
-      .ilike("texto", modoPix ? `Chave Pix%NF-e ${nf.nfe_number}%` : `Segue a NF-e ${nf.nfe_number}%`);
+      .ilike("texto", modoPix ? `Pagamento da NF-e ${nf.nfe_number}%` : `Segue a NF-e ${nf.nfe_number}%`);
     if ((count ?? 0) > 0) return recusa(db, tenantId, agentId, `${modoPix ? "Pix da " : ""}NF-e ${nf.nfe_number} já foi enviad${modoPix ? "o" : "a"} a este número nas últimas 24 h.`, 429, entrada);
     const po = so.customer_po_number?.trim();
     if (modoPix) {
@@ -204,13 +205,13 @@ async function postHandler(request: NextRequest) {
       const valor = total.toLocaleString("pt-BR", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
       envio = {
         kind: "texto",
-        texto: `Chave Pix para pagamento da NF-e ${nf.nfe_number} (pedido ${so.order_number}): CNPJ ${CHAVE_PIX_HD}, favorecido ${FAVORECIDO_PIX_HD}. Valor: R$ ${valor}. Por favor, envie o comprovante por aqui. Obrigado!\n\nHD Industrial`,
+        texto: `Pagamento da NF-e ${nf.nfe_number} (pedido ${so.order_number}): R$ ${valor} via Pix. A chave é o CNPJ da ${FAVORECIDO_PIX_HD} e vai na mensagem abaixo. Por favor, envie o comprovante por aqui. Obrigado!`,
       };
       nfePre = `pix:${nf.nfe_number}`;
     } else {
     envio = {
       kind: "texto",
-      texto: `Segue a NF-e ${nf.nfe_number} do pedido ${so.order_number}${po ? ` (${po})` : ""}:\n${nf.pdf_url}\n\nHD Industrial`,
+      texto: `Segue a NF-e ${nf.nfe_number} do pedido ${so.order_number}${po ? ` (${po})` : ""}:\n${nf.pdf_url}`,
     };
     nfePre = nf.nfe_number;
     }
@@ -289,6 +290,26 @@ async function postHandler(request: NextRequest) {
     approvalId: aprovacaoId,
   });
   if (!r.ok) return apiError(`Telnyx recusou: ${r.erro}`, 502);
+  // Pix: a chave vai numa segunda mensagem, sozinha, para o cliente copiar e colar (Helder 16/12).
+  if (nfePre?.startsWith("pix:")) {
+    const chave: Envio = { kind: "texto", texto: CHAVE_PIX_HD };
+    const r2 = await enviarTelnyx(numero, chave, `${chaveDoEnvio(numero, chave)}-${nfePre}-${dia}`);
+    await db.from("whatsapp_mensagens").insert({
+      tenant_id: tenantId,
+      telnyx_message_id: r2.ok ? r2.id : `erro:${chaveDoEnvio(numero, chave)}:${Date.now()}`,
+      direcao: "saida",
+      numero,
+      nome_contato: contato.nome,
+      texto: CHAVE_PIX_HD,
+      tipo: "text",
+      status: r2.ok ? "enviado" : `falhou ${r2.erro}`.slice(0, 200),
+      enviado_em: new Date().toISOString(),
+      customer_id: contato.customer_id,
+      supplier_id: contato.supplier_id,
+      payload: { ...marca, resposta: r2.resposta },
+    });
+    if (!r2.ok) return apiError(`Texto do Pix enviado, mas a chave falhou: ${r2.erro}`, 502);
+  }
   return apiOk({ ok: true, id: r.id, envio: tipoEnvio, contato: contato.nome, pre_autorizado: cobranca ? "cobranca_pc" : nfePre ? (nfePre.startsWith("pix:") ? "pix_nfe" : "nfe") : cotacao ? "cotacao" : false });
 }
 
