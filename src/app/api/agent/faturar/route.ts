@@ -169,6 +169,14 @@ async function postHandler(request: NextRequest) {
   if (acao === "emitir" || acao === "enviar") {
     const trava = await travaEfeitoExternoDoRobo(request, tenant, `faturar.${acao}`);
     if (trava) return trava;
+  }
+  // Pré-autorizado (Helder 16/12): reenviar ao cliente a NF-e JÁ AUTORIZADA do próprio pedido,
+  // só para o e-mail do cadastro (sem 'to' livre). Emitir continua pela fila do diretor.
+  const envioPreAutorizado =
+    acao === "enviar" &&
+    !(Array.isArray(body.to) && body.to.length) &&
+    (await notasDo(admin, tenant, so.id)).some((n) => n.status === "authorized");
+  if ((acao === "emitir" || acao === "enviar") && !envioPreAutorizado) {
     // Fase 5: robô só emite/envia com pedido APROVADO pelo diretor na fila (uma aprovação vale para emitir e enviar o mesmo PV).
     const valor = so.total != null ? ` (R$ ${Number(so.total).toLocaleString("pt-BR", { minimumFractionDigits: 2 })})` : "";
     const aprov = await exigirAprovacao(request, tenant, "faturista", body.aprovacao_id, {

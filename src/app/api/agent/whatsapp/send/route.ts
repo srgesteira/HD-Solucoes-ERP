@@ -109,6 +109,8 @@ async function postHandler(request: NextRequest) {
     if (!/^[a-z0-9_]{1,512}$/.test(nome)) return apiError("template.name inválido.", 400);
     const params = Array.isArray(tpl.params) ? tpl.params.map((x) => String(x ?? "").trim()) : [];
     envio = { kind: "modelo", nome, params };
+  } else if (typeof b.nfe_pv === "string" && b.nfe_pv.trim()) {
+    envio = { kind: "texto", texto: "" }; // texto da NF é montado pelo servidor (passo 4c)
   } else if (typeof b.texto === "string" && b.texto.trim()) {
     envio = { kind: "texto", texto: b.texto.trim().slice(0, 4000) };
   } else {
@@ -149,6 +151,51 @@ async function postHandler(request: NextRequest) {
     const conv = await cotacaoAbertaPelaHD(db, tenantId, numero);
     if (!proibido && conv.hdAntes && conv.temEntrada && conv.hojeCotacao < LIMITE_COTACAO_DIA) cotacao = true;
   }
+  // 4c. NF-e autorizada do próprio cliente (pré-autorizada, Helder 16/12): texto fixo montado aqui,
+  // só para número de contato do MESMO cliente do pedido, com a janela de 24 h aberta, 1 vez por NF por dia.
+  let nfePre: string | null = null;
+  if (typeof b.nfe_pv === "string" && b.nfe_pv.trim()) {
+    if (!jan.aberta) return recusa(db, tenantId, agentId, "NF por WhatsApp só com a janela de 24 h aberta.", 409, entrada);
+    if (!contato.customer_id) return recusa(db, tenantId, agentId, "Número não é de contato de cliente no cadastro (cadastre o contato no CRM).", 403, entrada);
+    const q = b.nfe_pv.trim().toUpperCase();
+    const num = q.match(/(\d+)\D*$/)?.[1]?.replace(/^0+/, "") ?? "";
+    const { data: pedidos } = await db
+      .from("sales_orders")
+      .select("id, order_number, customer_id, customer_po_number")
+      .eq("tenant_id", tenantId)
+      .ilike("order_number", `%${num || q}`)
+      .limit(20);
+    const so = ((pedidos ?? []) as Array<{ id: string; order_number: string; customer_id: string | null; customer_po_number: string | null }>).find(
+      (p) => p.order_number.toUpperCase() === q || p.order_number.replace(/^.*-0*/, "") === num
+    );
+    if (!so) return recusa(db, tenantId, agentId, `Pedido ${b.nfe_pv} não encontrado.`, 404, entrada);
+    if (so.customer_id !== contato.customer_id) return recusa(db, tenantId, agentId, `${so.order_number} não é do cliente deste número.`, 403, entrada);
+    const { data: notas } = await db
+      .from("nfes")
+      .select("nfe_number, pdf_url, status, created_at")
+      .eq("tenant_id", tenantId)
+      .eq("sales_order_id", so.id)
+      .eq("status", "authorized")
+      .order("created_at", { ascending: false })
+      .limit(1);
+    const nf = (notas ?? [])[0] as { nfe_number: string | null; pdf_url: string | null } | undefined;
+    if (!nf?.pdf_url) return recusa(db, tenantId, agentId, `${so.order_number} não tem NF-e autorizada com PDF.`, 409, entrada);
+    const { count } = await db
+      .from("whatsapp_mensagens")
+      .select("id", { count: "exact", head: true })
+      .eq("tenant_id", tenantId)
+      .eq("numero", numero)
+      .eq("direcao", "saida")
+      .gte("enviado_em", new Date(Date.now() - 24 * 3600 * 1000).toISOString())
+      .ilike("texto", `%NF-e ${nf.nfe_number}%`);
+    if ((count ?? 0) > 0) return recusa(db, tenantId, agentId, `NF-e ${nf.nfe_number} já foi enviada a este número nas últimas 24 h.`, 429, entrada);
+    const po = so.customer_po_number?.trim();
+    envio = {
+      kind: "texto",
+      texto: `Segue a NF-e ${nf.nfe_number} do pedido ${so.order_number}${po ? ` (${po})` : ""}:\n${nf.pdf_url}\n\nHD Industrial`,
+    };
+    nfePre = nf.nfe_number;
+  }
   if (cobranca) {
     if (contato.tipo !== "fornecedor" || !contato.supplier_id) {
       return recusa(db, tenantId, agentId, "O modelo de cobrança de PC só vai para número de fornecedor do cadastro.", 403, entrada);
@@ -176,6 +223,8 @@ async function postHandler(request: NextRequest) {
     if (autorizado.numero !== numero) {
       return recusa(db, tenantId, agentId, `Cobrança por WhatsApp não autorizada: ${autorizado.motivo ?? "número diferente do whatsapp_cobranca"}.`, 403, entrada);
     }
+  } else if (nfePre) {
+    // pré-autorizado: NF-e autorizada do próprio cliente (texto fixo, sem valores livres)
   } else if (cotacao) {
     // pré-autorizado: resposta técnica em cotação aberta pela HD (sem aprovação)
   } else {
@@ -195,7 +244,7 @@ async function postHandler(request: NextRequest) {
   // Envio
   const dia = new Date().toLocaleDateString("sv-SE", { timeZone: "America/Sao_Paulo" });
   const r = await enviarTelnyx(numero, envio, `${chaveDoEnvio(numero, envio)}-${dia}`);
-  const marca = { _hd: { envio: tipoEnvio, pc: cobranca ? pc : null, robo: roboSlug, aprovacao_id: aprovacaoId, pre_autorizado: cobranca ? "cobranca_pc" : cotacao ? "cotacao" : null } };
+  const marca = { _hd: { envio: tipoEnvio, pc: cobranca ? pc : null, robo: roboSlug, aprovacao_id: aprovacaoId, pre_autorizado: cobranca ? "cobranca_pc" : nfePre ? "nfe" : cotacao ? "cotacao" : null } };
   await db.from("whatsapp_mensagens").insert({
     tenant_id: tenantId,
     telnyx_message_id: r.ok ? r.id : `erro:${chaveDoEnvio(numero, envio)}:${Date.now()}`,
@@ -221,7 +270,7 @@ async function postHandler(request: NextRequest) {
     approvalId: aprovacaoId,
   });
   if (!r.ok) return apiError(`Telnyx recusou: ${r.erro}`, 502);
-  return apiOk({ ok: true, id: r.id, envio: tipoEnvio, contato: contato.nome, pre_autorizado: cobranca ? "cobranca_pc" : cotacao ? "cotacao" : false });
+  return apiOk({ ok: true, id: r.id, envio: tipoEnvio, contato: contato.nome, pre_autorizado: cobranca ? "cobranca_pc" : nfePre ? "nfe" : cotacao ? "cotacao" : false });
 }
 
 export const POST = comLogDoRobo("whatsapp", "hd_central", postHandler);
