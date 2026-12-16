@@ -161,11 +161,13 @@ export async function enviosDeHoje(db: UntypedAdmin, tenantId: string, numero: s
 
 export type Envio =
   | { kind: "texto"; texto: string }
-  | { kind: "modelo"; nome: string; params: string[] };
+  | { kind: "modelo"; nome: string; params: string[] }
+  | { kind: "documento"; url: string; nome: string; legenda?: string };
 
 /** Texto do envio para gravar e mostrar (modelo de cobrança preenchido; outros, nome + parâmetros). */
 export function textoDoEnvio(e: Envio): string {
   if (e.kind === "texto") return e.texto;
+  if (e.kind === "documento") return `[documento ${e.nome}]${e.legenda ? " " + e.legenda : ""}`;
   if (e.nome === MODELO_COBRANCA_PC) {
     return `Olá, ${e.params[0] ?? ""}, tudo bem? Passando para acompanhar ${e.params[1] ?? ""}. Consegue me confirmar a previsão de entrega? Obrigado!`;
   }
@@ -187,6 +189,8 @@ export async function enviarTelnyx(numero: string, e: Envio, idempotencia: strin
   const whatsapp_message =
     e.kind === "texto"
       ? { type: "text", text: { body: e.texto.slice(0, 4000), preview_url: false } }
+      : e.kind === "documento"
+      ? { type: "document", document: { link: e.url, filename: e.nome.slice(0, 240), ...(e.legenda ? { caption: e.legenda.slice(0, 1000) } : {}) } }
       : {
           type: "template",
           template: {

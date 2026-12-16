@@ -2,6 +2,8 @@ import { NextRequest } from "next/server";
 import { apiError, apiOk } from "@/modules/core/lib/http";
 import { authenticateAgent, comLogDoRobo, writeAuditLog } from "@/modules/agent/lib/governance";
 import { exigirAprovacao } from "@/modules/agent/lib/approvals";
+import { createSupabaseAdminClient } from "@/shared/db/supabase/admin";
+import { BUCKET_ANEXOS } from "@/modules/agent/lib/email-anexos";
 import { lerFeriados } from "@/modules/agent/lib/feriados";
 import { dentroDoHorarioUtil } from "@/modules/agent/lib/tempo-util";
 import {
@@ -66,6 +68,18 @@ const PROIBIDO_COTACAO = [
 const CHAVE_PIX_HD = "38329972000105";
 const FAVORECIDO_PIX_HD = "H D Projetos e Soluções Industriais Ltda";
 
+/**
+ * Autonomia da HD Central (Helder 16/12): texto livre e documentos saem sem fila.
+ * Única trava: mensagem com dado bancário/Pix que NÃO seja o CNPJ da HD (golpe de troca de conta) → fila.
+ */
+function suspeitaBancaria(texto: string): boolean {
+  if (!/\b(pix|chave|ag[eê]ncia|conta corrente|conta poupan[cç]a|dados banc[aá]rios|banco|transfer[eê]ncia|dep[oó]sito)\b/i.test(texto)) return false;
+  const numeros = (texto.match(/[\d.\/-]{11,20}/g) ?? []).map((t) => t.replace(/\D/g, "")).filter((d) => d.length >= 11);
+  if (numeros.some((d) => d !== "38329972000105")) return true;
+  const emails = texto.match(/[\w.+-]+@[\w-]+\.[\w.]+/g) ?? [];
+  return emails.some((e) => !/@hdindustrial\.ind\.br$/i.test(e));
+}
+
 async function cotacaoAbertaPelaHD(db: Parameters<typeof writeAuditLog>[0], tenantId: string, numero: string) {
   const desde = new Date(Date.now() - 7 * 24 * 3600 * 1000).toISOString();
   const { data } = await (db as unknown as { from: (t: string) => any })
@@ -114,6 +128,22 @@ async function postHandler(request: NextRequest) {
     if (!/^[a-z0-9_]{1,512}$/.test(nome)) return apiError("template.name inválido.", 400);
     const params = Array.isArray(tpl.params) ? tpl.params.map((x) => String(x ?? "").trim()) : [];
     envio = { kind: "modelo", nome, params };
+  } else if (b.documento && typeof b.documento === "object") {
+    const d = b.documento as { base64?: unknown; nome?: unknown; legenda?: unknown };
+    const nome = String(d.nome ?? "").trim().replace(/[\\/:*?"<>|]+/g, "-");
+    const base64 = String(d.base64 ?? "");
+    if (!nome || !base64) return apiError("documento: informe nome e base64.", 400);
+    const conteudo = Buffer.from(base64, "base64");
+    if (!conteudo.length || conteudo.length > 15 * 1024 * 1024) return apiError("documento: vazio ou maior que 15 MB.", 400);
+    const storage = createSupabaseAdminClient().storage.from(BUCKET_ANEXOS);
+    const caminho = `whatsapp/${tenantId}/${Date.now()}-${nome}`;
+    const tipoArq = /\.pdf$/i.test(nome) ? "application/pdf" : /\.png$/i.test(nome) ? "image/png" : /\.jpe?g$/i.test(nome) ? "image/jpeg" : "application/octet-stream";
+    const up = await storage.upload(caminho, conteudo, { contentType: tipoArq, upsert: true });
+    if (up.error) return apiError(`documento: falha ao guardar (${up.error.message}).`, 500);
+    const assinado = await storage.createSignedUrl(caminho, 7 * 24 * 3600);
+    if (assinado.error || !assinado.data?.signedUrl) return apiError("documento: falha ao gerar link.", 500);
+    const legenda = typeof d.legenda === "string" && d.legenda.trim() ? d.legenda.trim().slice(0, 1000) : undefined;
+    envio = { kind: "documento", url: assinado.data.signedUrl, nome, legenda };
   } else if ((typeof b.nfe_pv === "string" && b.nfe_pv.trim()) || (typeof b.pix_pv === "string" && b.pix_pv.trim())) {
     envio = { kind: "texto", texto: "" }; // texto da NF é montado pelo servidor (passo 4c)
   } else if (typeof b.texto === "string" && b.texto.trim()) {
@@ -132,7 +162,7 @@ async function postHandler(request: NextRequest) {
   const [contato, jan, hoje] = await Promise.all([acharContato(db, tenantId, numero), janela(db, tenantId, numero), enviosDeHoje(db, tenantId, numero)]);
 
   // 2. Janela de 24 h
-  if (envio.kind === "texto" && !jan.aberta) {
+  if (envio.kind !== "modelo" && !jan.aberta) {
     return recusa(db, tenantId, agentId, "Fora da janela de 24 h: o contato não escreveu nas últimas 24 h. Use um modelo aprovado.", 409, entrada);
   }
 
@@ -245,6 +275,8 @@ async function postHandler(request: NextRequest) {
     }
   } else if (nfePre) {
     // pré-autorizado: NF-e autorizada do próprio cliente (texto fixo, sem valores livres)
+  } else if (roboSlug === "hd_central" && envio.kind !== "modelo" && !suspeitaBancaria(textoDoEnvio(envio))) {
+    // autonomia da HD Central: texto livre e documentos, sem fila (exceto dado bancário estranho)
   } else if (cotacao) {
     // pré-autorizado: resposta técnica em cotação aberta pela HD (sem aprovação)
   } else {
