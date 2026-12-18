@@ -16,7 +16,7 @@ export async function syncBomMaterialUnitCostsForParent(
 ): Promise<number> {
   const { data: lines, error: lineErr } = await admin
     .from("product_components")
-    .select("id, component_product_id")
+    .select("id, component_product_id, unit_cost")
     .eq("parent_product_id", parentProductId)
     .eq("tenant_id", tenantId)
     .eq("is_labor", false);
@@ -49,6 +49,8 @@ export async function syncBomMaterialUnitCostsForParent(
     const cid = line.component_product_id as string;
     const nextCost = costById.get(cid);
     if (nextCost === undefined) continue;
+    // Só grava o que mudou (a cascata de custo passava de 60 s regravando linhas iguais).
+    if (line.unit_cost !== null && roundBomCost(Number(line.unit_cost)) === nextCost) continue;
 
     const { error: upErr } = await admin
       .from("product_components")

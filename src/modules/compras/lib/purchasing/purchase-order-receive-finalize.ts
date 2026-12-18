@@ -9,6 +9,10 @@ import {
   keepPurchaseOrderPayablesAsForecast,
 } from "@/modules/compras/lib/purchasing/purchase-payables";
 import { todayIsoSaoPaulo } from "@/shared/utils/date";
+import {
+  schedulePurchaseCostPropagation,
+  type CostPropagationMode,
+} from "@/modules/compras/lib/purchasing/purchase-cost-propagation";
 
 type Admin = SupabaseClient<Database>;
 
@@ -41,6 +45,8 @@ export type FinalizePurchaseOrderReceiveResult = {
   receive: ReceivePurchaseOrderResult;
   payablesConfirmed: number;
   payablesBaseDate: string;
+  /** Cascata de custo nas composições: roda depois da resposta (after_response). */
+  costPropagation: CostPropagationMode;
 };
 
 function dayOnly(iso: string | null | undefined): string | null {
@@ -50,9 +56,13 @@ function dayOnly(iso: string | null | undefined): string | null {
 }
 
 /**
- * Handler único de recebimento de PC: estoque → grava data real → efectivar AP.
+ * Handler único de recebimento de PC: estoque → grava data real → efectivar AP → (depois) cascata de custo.
  * Ordem importa: actual_delivery (NF ou recebimento) fica persistida ANTES
  * de effectivatePurchaseOrderPayables calcular o vencimento.
+ *
+ * Idempotente: o estoque entra por delta (quantidade − já recebida). Se um recebimento anterior
+ * caiu no meio (ex.: 504 com estoque lançado e PC ainda 'confirmed'), reenviar completa
+ * status/NF/conta a pagar sem duplicar estoque.
  */
 export async function finalizePurchaseOrderReceive(
   admin: Admin,
@@ -60,7 +70,16 @@ export async function finalizePurchaseOrderReceive(
   orderId: string,
   options?: FinalizePurchaseOrderReceiveOptions
 ): Promise<FinalizePurchaseOrderReceiveResult> {
-  const receive = await applyPurchaseOrderReceive(admin, tenantId, orderId);
+  const receive = await applyPurchaseOrderReceive(admin, tenantId, orderId, {
+    deferCostPropagation: true,
+  });
+  // Agendada já (roda depois da resposta), mesmo que algo abaixo falhe: o custo já mudou no catálogo.
+  const costPropagation = await schedulePurchaseCostPropagation(
+    admin,
+    tenantId,
+    receive.costPropagationProductIds,
+    `recebimento PC ${orderId}`
+  );
 
   const invoiceIssueDate =
     dayOnly(options?.invoiceIssueDate) ?? dayOnly(options?.actualDelivery);
@@ -118,6 +137,7 @@ export async function finalizePurchaseOrderReceive(
       receive,
       payablesConfirmed: 0,
       payablesBaseDate: materialEntryDate,
+      costPropagation,
     };
   }
 
@@ -139,5 +159,6 @@ export async function finalizePurchaseOrderReceive(
     receive,
     payablesConfirmed: effectivated.confirmed,
     payablesBaseDate: effectivated.baseDate,
+    costPropagation,
   };
 }

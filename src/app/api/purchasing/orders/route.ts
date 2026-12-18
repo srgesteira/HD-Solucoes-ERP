@@ -8,20 +8,16 @@ import {
   getCurrentTenantId,
   isCurrentUserTenantAdmin,
 } from "@/modules/core/lib/tenant";
-import { nextPurchaseOrderNumber } from "@/modules/compras/lib/purchasing/purchase-order-number";
-import { computePurchaseOrderTotal } from "@/modules/compras/lib/purchasing/purchase-order-totals";
+import type { PurchaseOrderLineInput } from "@/modules/compras/lib/purchasing/purchase-order-edit";
 import {
-  syncPurchaseOrderItems,
-  type PurchaseOrderLineInput,
-} from "@/modules/compras/lib/purchasing/purchase-order-edit";
-import { purchaseOrderItemsPayloadSchema } from "@/shared/contracts/purchase-order.schema";
-import { lineSubtotal, roundMoney } from "@/modules/compras/lib/purchasing/purchase-order-item-taxes";
+  createPurchaseOrder,
+  purchaseOrderLinesFromPayload,
+} from "@/modules/compras/lib/purchasing/purchase-order-create";
 import {
   coerceSalesOrderInt,
   parsePaymentDaysBetween,
 } from "@/shared/contracts/sales-order.schema";
 import { installmentAmountsFromBody } from "@/shared/utils/payment-installment-amounts";
-import { assertLineTaxesUnchangedOutsideFaturamento } from "@/shared/auth/field-permissions";
 import { applyTokenFieldIlikeOrFilters } from "@/shared/utils/universal-search";
 import { sortPurchaseOrderItemsByLineNumber } from "@/modules/compras/lib/purchasing/purchase-order-items-order";
 import { todayIsoSaoPaulo } from "@/shared/utils/date";
@@ -153,7 +149,7 @@ export async function POST(request: NextRequest) {
   if (!body || typeof body !== "object") return apiError("Body inválido", 400);
   const b = body as Record<string, unknown>;
 
-  let po_number =
+  const po_number =
     typeof b.po_number === "string" ? b.po_number.trim() : "";
 
   const supplier_id =
@@ -238,153 +234,41 @@ export async function POST(request: NextRequest) {
 
   const admin = createSupabaseAdminClient();
 
-  if (!po_number) {
-    po_number = await nextPurchaseOrderNumber(admin, tenantId, order_date);
-  }
-
-  if (supplier_id) {
-    const { data: sup } = await admin
-      .from("suppliers")
-      .select("id")
-      .eq("id", supplier_id)
-      .eq("tenant_id", tenantId)
-      .maybeSingle();
-    if (!sup) return apiError("Fornecedor inválido", 400);
-  }
-
   const { data: profile } = await admin
     .from("user_profiles")
     .select("id")
     .eq("id", user.id)
     .maybeSingle();
 
-  let subtotal = 0;
   let linesForSync: PurchaseOrderLineInput[] | null = null;
   if (b.items !== undefined) {
-    const zItems = purchaseOrderItemsPayloadSchema.safeParse(b.items);
-    if (!zItems.success) {
-      return apiError(
-        zItems.error.issues[0]?.message ?? "Itens inválidos",
-        400
-      );
-    }
-    linesForSync = zItems.data.map((row) => {
-      const sub = lineSubtotal(row.quantity, row.unit_price);
-      const tax_base =
-        row.tax_base !== undefined
-          ? roundMoney(row.tax_base)
-          : roundMoney(sub + row.ipi_value);
-      return {
-        product_id: row.product_id,
-        description: row.description,
-        show_product_description: row.show_product_description,
-        quantity: row.quantity,
-        unit: row.unit,
-        unit_price: row.unit_price,
-        icms_rate: row.icms_rate,
-        icms_value: row.icms_value,
-        ipi_rate: row.ipi_rate,
-        ipi_value: row.ipi_value,
-        tax_base,
-        usage_type: row.usage_type ?? null,
-        item_notes: row.item_notes ?? null,
-      };
-    });
-    const taxGate = assertLineTaxesUnchangedOutsideFaturamento(
-      "purchase_order_items",
-      "compras",
-      linesForSync,
-      new Map()
-    );
-    if (!taxGate.ok) return apiError(taxGate.message, taxGate.status);
+    const parsedLines = purchaseOrderLinesFromPayload(b.items);
+    if (!parsedLines.ok) return apiError(parsedLines.message, parsedLines.status);
+    linesForSync = parsedLines.lines;
   }
 
-  const { data: inserted, error } = await admin
-    .from("purchase_orders")
-    .insert({
-      tenant_id: tenantId,
-      po_number,
-      supplier_id,
-      order_date,
-      expected_delivery,
-      etapa,
-      notes,
-      status: "draft",
-      requested_by: profile?.id ?? null,
-      discount,
-      tax,
-      freight_cost,
-      insurance_cost,
-      other_costs,
-      total_tax_non_creditable,
-      payment_installments,
-      payment_days_to_first_due,
-      payment_days_between_installments,
-      payment_installment_amounts:
-        amountsParsed.payment_installment_amounts ?? [],
-      subtotal: 0,
-      total: 0,
-    })
-    .select("id")
-    .single();
-
-  if (error?.code === "23505") {
-    return apiError("Número de pedido já existe", 409);
-  }
-  if (error) {
-    return apiError(
-      "Erro ao criar pedido de compra: " + error.message,
-      supabaseErrorToHttp(error.code)
-    );
-  }
-
-  const orderId = inserted.id;
-
-  let total_icms = 0;
-  let total_ipi = 0;
-  let total_tax_base = 0;
-
-  if (linesForSync) {
-    const sync = await syncPurchaseOrderItems(
-      admin,
-      tenantId,
-      orderId,
-      linesForSync
-    );
-    if (!sync.ok) {
-      await admin.from("purchase_orders").delete().eq("id", orderId);
-      return apiError(sync.message, 400);
-    }
-    subtotal = sync.subtotal;
-    total_icms = sync.total_icms;
-    total_ipi = sync.total_ipi;
-    total_tax_base = sync.total_tax_base;
-  }
-
-  const total = computePurchaseOrderTotal({
-    subtotal,
+  const created = await createPurchaseOrder(admin, tenantId, {
+    po_number,
+    supplier_id,
+    order_date,
+    expected_delivery,
+    etapa,
+    notes,
+    requested_by: profile?.id ?? null,
     discount,
     tax,
-    total_icms,
-    total_ipi,
     freight_cost,
     insurance_cost,
     other_costs,
     total_tax_non_creditable,
+    payment_installments,
+    payment_days_to_first_due,
+    payment_days_between_installments,
+    payment_installment_amounts: amountsParsed.payment_installment_amounts ?? [],
+    lines: linesForSync,
   });
-
-  const { error: totalsErr } = await admin
-    .from("purchase_orders")
-    .update({ subtotal, total_icms, total_ipi, total_tax_base, total })
-    .eq("id", orderId)
-    .eq("tenant_id", tenantId);
-
-  if (totalsErr) {
-    return apiError(
-      "Pedido criado, mas falhou ao actualizar totais: " + totalsErr.message,
-      500
-    );
-  }
+  if (!created.ok) return apiError(created.message, created.status);
+  const orderId = created.id;
 
   const { data: detail, error: detailErr } = await admin
     .from("purchase_orders")

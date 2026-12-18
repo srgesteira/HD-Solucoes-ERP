@@ -10,6 +10,8 @@ import {
 import { finalizePurchaseOrderReceive } from "@/modules/compras/lib/purchasing/purchase-order-receive-finalize";
 
 export const dynamic = "force-dynamic";
+// Recebimento: a cascata de custo nas composições roda depois da resposta (after) dentro deste limite.
+export const maxDuration = 300;
 
 type Params = { params: Promise<{ id: string }> };
 

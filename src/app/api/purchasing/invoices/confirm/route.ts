@@ -11,6 +11,8 @@ import { purchaseInvoiceConfirmSchema } from "@/shared/contracts/purchase-invoic
 import { applyPurchaseInvoiceConfirm } from "@/modules/compras/lib/purchasing/apply-purchase-invoice-confirm";
 
 export const dynamic = "force-dynamic";
+// Recebimento: a cascata de custo nas composições roda depois da resposta (after) dentro deste limite.
+export const maxDuration = 300;
 
 export async function POST(request: NextRequest) {
   const supabase = await createServerSupabaseClient();

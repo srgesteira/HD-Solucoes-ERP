@@ -3,7 +3,7 @@ import type { Database } from "@/modules/core/types/database";
 import { applyInventoryInbound } from "@/modules/almoxarifado/lib/inventory-inbound";
 import { INVENTORY_ORIGIN } from "@/modules/almoxarifado/lib/inventory-origins";
 import { recordProductPriceHistory } from "@/modules/engenharia/lib/products/product-price-history";
-import { propagateComponentCostChange } from "@/modules/engenharia/lib/products/propagate-component-cost";
+import { propagateComponentCostChanges } from "@/modules/engenharia/lib/products/propagate-component-cost";
 import { computeLandedUnitCost } from "@/modules/compras/lib/purchasing/landed-unit-cost";
 import { num } from "@/modules/compras/lib/purchasing/purchase-order-totals";
 
@@ -36,7 +36,45 @@ export type ReceivePurchaseOrderResult = {
   itemsUpdated: number;
   productsCostUpdated: number;
   inventoryMovements: number;
+  /**
+   * Produtos cujo custo precisa propagar nas composições. Com `deferCostPropagation`,
+   * quem chamou agenda a cascata (ver schedulePurchaseCostPropagation).
+   */
+  costPropagationProductIds: string[];
 };
+
+export type ApplyPurchaseOrderReceiveOptions = {
+  /**
+   * 18/12/2026: não roda a cascata de custo aqui. O recebimento grava status/NF/conta a pagar
+   * primeiro e a cascata roda depois da resposta (ela passava de 300 s com parafusos M6).
+   */
+  deferCostPropagation?: boolean;
+};
+
+/** O último custo de compra do produto já é o deste recebimento (mesmo PC e mesmo valor)? */
+async function hasReceivePriceHistory(
+  admin: Admin,
+  tenantId: string,
+  productId: string,
+  orderId: string,
+  value: number
+): Promise<boolean> {
+  const { data, error } = await admin
+    .from("product_price_history")
+    .select("value, notes")
+    .eq("tenant_id", tenantId)
+    .eq("product_id", productId)
+    .eq("price_type", "purchase")
+    .eq("position", 1)
+    .limit(1);
+  if (error) return false;
+  const last = data?.[0];
+  if (!last) return false;
+  return (
+    String(last.notes ?? "").includes(orderId) &&
+    Math.abs(Number(last.value) - value) < 0.00005
+  );
+}
 
 /**
  * Custo pousado no recebimento:
@@ -46,7 +84,8 @@ export type ReceivePurchaseOrderResult = {
 export async function applyPurchaseOrderReceive(
   admin: Admin,
   tenantId: string,
-  orderId: string
+  orderId: string,
+  options?: ApplyPurchaseOrderReceiveOptions
 ): Promise<ReceivePurchaseOrderResult> {
   const { data: order, error: orderErr } = await admin
     .from("purchase_orders")
@@ -127,25 +166,33 @@ export async function applyPurchaseOrderReceive(
       inventoryMovements += 1;
     }
 
-    if (item.product_id) {
+    // Reenvio de um recebimento que caiu no meio (item já recebido, delta 0): o estoque não entra
+    // de novo (delta) e o histórico de preço deste PC não é duplicado — só garante a cascata de custo.
+    const alreadyPriced =
+      delta <= 0.0001 && item.product_id
+        ? await hasReceivePriceHistory(admin, tenantId, item.product_id, orderId, newUnitCost)
+        : false;
+    if (item.product_id && !alreadyPriced) {
       await recordProductPriceHistory(admin, tenantId, item.product_id, {
         priceType: "purchase",
         value: newUnitCost,
         notes: `Recebimento pedido de compra (${orderId}) — custo com IPI e despesas rateadas`,
       });
       productsCostUpdated += 1;
-      propagatedProductIds.add(item.product_id);
     }
+    if (item.product_id) propagatedProductIds.add(item.product_id);
   }
 
-  for (const productId of propagatedProductIds) {
-    await propagateComponentCostChange(admin, tenantId, productId);
+  const costPropagationProductIds = [...propagatedProductIds];
+  if (!options?.deferCostPropagation && costPropagationProductIds.length) {
+    await propagateComponentCostChanges(admin, tenantId, costPropagationProductIds);
   }
 
   return {
     itemsUpdated: rows.length,
     productsCostUpdated,
     inventoryMovements,
+    costPropagationProductIds,
   };
 }
 

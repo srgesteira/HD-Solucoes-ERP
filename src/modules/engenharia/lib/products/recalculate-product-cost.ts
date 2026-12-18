@@ -16,7 +16,14 @@ type Admin = SupabaseClient<Database>;
 export async function recalculateProductCost(
   admin: Admin,
   tenantId: string,
-  productId: string
+  productId: string,
+  options?: {
+    /**
+     * cost_price do pai antes do recálculo. Se o custo novo for igual, não grava
+     * histórico (evita encher o histórico e milhares de escritas na cascata).
+     */
+    previousCost?: number;
+  }
 ): Promise<number> {
   await syncBomMaterialUnitCostsForParent(admin, tenantId, productId);
 
@@ -52,6 +59,13 @@ export async function recalculateProductCost(
   const embalagem = embalagemPct > 0 ? (materiais * embalagemPct) / 100 : 0;
 
   const rounded = roundBomCost(totalCost + embalagem);
+
+  if (
+    options?.previousCost !== undefined &&
+    roundBomCost(Number(options.previousCost)) === rounded
+  ) {
+    return rounded;
+  }
 
   await recordProductPriceHistory(admin, tenantId, productId, {
     priceType: "production_cost",

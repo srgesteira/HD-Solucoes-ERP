@@ -6,6 +6,14 @@ import { apiError, apiOk } from "@/modules/core/lib/http";
 import { getCurrentTenantId, isCurrentUserTenantAdmin } from "@/modules/core/lib/tenant";
 import { comLogDoRobo } from "@/modules/agent/lib/governance";
 import { finalizePurchaseOrderReceive } from "@/modules/compras/lib/purchasing/purchase-order-receive-finalize";
+import {
+  createPurchaseOrder,
+  purchaseOrderLinesFromPayload,
+} from "@/modules/compras/lib/purchasing/purchase-order-create";
+import {
+  ensurePayablesForPurchaseOrder,
+  purchaseOrderRowToPayablesInput,
+} from "@/modules/compras/lib/purchasing/purchase-payables";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
@@ -31,6 +39,16 @@ export const maxDuration = 300;
  *       e o vencimento da nota; parcela já paga não muda). Devolve as contas do PC depois.
  *   {"acao":"confirmar","pc":"65/2026","previsao"?:"AAAA-MM-DD"} (15/12/2026) → fornecedor confirmou o pedido:
  *       status enviado → confirmado (para a cobrança "recebeu meu pedido?"); previsão opcional junto.
+ *   {"acao":"criar_estoque", ...} (18/12/2026) → PC de ESTOQUE sem requisição/PV (compra de balcão), mesma regra
+ *       de criação da tela (createPurchaseOrder). Só registra no ERP: não envia nada ao fornecedor.
+ *       Campos: fornecedor_id | fornecedor (nome, razão social ou CNPJ), itens:[{codigo, quantidade, preco_unitario,
+ *       unidade?, descricao?, ipi_valor?}], data?, previsao?, parcelas?(1), dias_primeiro_vencimento?(30),
+ *       dias_entre_parcelas?(0), forma_pagamento?, frete?, observacao?, etapa?("compra"),
+ *       status?("confirmado" | "rascunho"; confirmado já gera a conta a pagar em previsão).
+ *   {"acao":"renomear_produto","codigo":"MP-…","nome":"…"} (18/12/2026) → troca o nome do produto/insumo.
+ *   receber (18/12/2026): a cascata de custo nas composições roda depois da resposta; reenviar o recebimento
+ *       de um PC que caiu no meio (estoque já lançado, PC ainda confirmado) completa status/NF/conta sem
+ *       duplicar estoque (entrada por delta).
  */
 
 type Admin = ReturnType<typeof createSupabaseAdminClient>;
@@ -180,13 +198,17 @@ async function postHandler(request: NextRequest): Promise<NextResponse> {
 
   const b = ((await request.json().catch(() => null)) ?? {}) as Record<string, unknown>;
   const acao = String(b.acao ?? "");
-  const numero = String(b.pc ?? "").trim();
-  if (!numero) return apiError("Informe pc (ex.: 60/2026).", 400);
   const iso = (v: unknown) => {
     const d = String(v ?? "").slice(0, 10);
     return /^\d{4}-\d{2}-\d{2}$/.test(d) ? d : null;
   };
   const hoje = new Date().toLocaleDateString("en-CA", { timeZone: "America/Sao_Paulo" });
+
+  if (acao === "criar_estoque") return criarPcEstoque(admin, db, tenant, b, iso, hoje);
+  if (acao === "renomear_produto") return renomearProduto(db, tenant, b);
+
+  const numero = String(b.pc ?? "").trim();
+  if (!numero) return apiError("Informe pc (ex.: 60/2026).", 400);
 
   const { data: pcs, error } = await db
     .from("purchase_orders")
@@ -284,7 +306,7 @@ async function postHandler(request: NextRequest): Promise<NextResponse> {
       }
     }
     try {
-      const { receive, payablesBaseDate, payablesConfirmed } = await finalizePurchaseOrderReceive(admin, tenant, pc.id, {
+      const { receive, payablesBaseDate, payablesConfirmed, costPropagation } = await finalizePurchaseOrderReceive(admin, tenant, pc.id, {
         awaitingInvoice: aguardandoNf,
         materialArrivalDate: chegada ?? undefined,
         invoiceIssueDate: nfData ?? undefined,
@@ -298,13 +320,217 @@ async function postHandler(request: NextRequest): Promise<NextResponse> {
         nf_status: aguardandoNf ? "aguardando" : "lancada",
         receive,
         payables: { baseDate: payablesBaseDate, confirmed: payablesConfirmed, forecast: aguardandoNf },
+        custo_composicoes: costPropagation === "after_response" ? "recalculando em segundo plano" : costPropagation,
       });
     } catch (err) {
       return apiError(err instanceof Error ? err.message : "Erro ao processar recebimento.", 500);
     }
   }
 
-  return apiError('acao inválida: use receber, previsao, confirmar ou nf.', 400);
+  return apiError("acao inválida: use receber, previsao, confirmar, nf, criar_estoque ou renomear_produto.", 400);
+}
+
+type Db = ReturnType<typeof asUntypedAdmin>;
+const num = (v: unknown, padrao: number) => (v === undefined || v === null || v === "" ? padrao : Number(v));
+
+/** Produto por código (code) ou código técnico, exato. */
+async function acharProdutos(db: Db, tenant: string, codigos: string[]) {
+  const out = new Map<string, { id: string; code: string | null; technical_code: string | null; name: string; unit: string | null; is_active: boolean }>();
+  if (!codigos.length) return out;
+  const lista = [...new Set(codigos.flatMap((c) => [c, c.toUpperCase()]))].map((c) => `"${c.replace(/"/g, "")}"`).join(",");
+  const { data, error } = await db
+    .from("products")
+    .select("id, code, technical_code, name, unit, is_active")
+    .eq("tenant_id", tenant)
+    .or(`code.in.(${lista}),technical_code.in.(${lista})`)
+    .limit(500);
+  if (error) throw new Error(error.message);
+  type P = { id: string; code: string | null; technical_code: string | null; name: string; unit: string | null; is_active: boolean };
+  for (const p of (data ?? []) as P[]) {
+    if (p.code) out.set(p.code.toUpperCase(), p);
+    if (p.technical_code && !out.has(p.technical_code.toUpperCase())) out.set(p.technical_code.toUpperCase(), p);
+  }
+  return out;
+}
+
+async function criarPcEstoque(
+  admin: Admin,
+  db: Db,
+  tenant: string,
+  b: Record<string, unknown>,
+  iso: (v: unknown) => string | null,
+  hoje: string
+): Promise<NextResponse> {
+  // Fornecedor: id, ou nome/razão social/CNPJ (precisa achar exatamente um ativo; não cadastra).
+  let fornecedorId = typeof b.fornecedor_id === "string" && b.fornecedor_id.trim() ? b.fornecedor_id.trim() : null;
+  let fornecedorNome = "";
+  if (fornecedorId) {
+    const { data: f } = await db.from("suppliers").select("id, name").eq("id", fornecedorId).eq("tenant_id", tenant).maybeSingle();
+    if (!f) return apiError("fornecedor_id não encontrado.", 404);
+    fornecedorNome = String((f as { name: string }).name);
+  } else {
+    const termo = String(b.fornecedor ?? "").replace(/[%*,()\\]/g, " ").replace(/\s+/g, " ").trim();
+    if (termo.length < 3) return apiError("Informe fornecedor_id ou fornecedor (nome, razão social ou CNPJ).", 400);
+    const digitos = termo.replace(/\D/g, "");
+    const filtro =
+      digitos.length >= 11
+        ? `document.ilike.%${digitos}%,document.ilike.%${termo}%`
+        : `name.ilike.%${termo}%,legal_name.ilike.%${termo}%`;
+    const { data: fs, error } = await db
+      .from("suppliers")
+      .select("id, name, legal_name, document")
+      .eq("tenant_id", tenant)
+      .eq("is_active", true)
+      .or(filtro)
+      .limit(10);
+    if (error) return apiError("Erro ao buscar fornecedor", 500, error.message);
+    const achados = (fs ?? []) as Array<{ id: string; name: string; legal_name: string | null; document: string | null }>;
+    const exato = achados.filter((f) => f.name.toLowerCase() === termo.toLowerCase());
+    const escolhido = exato.length === 1 ? exato[0] : achados.length === 1 ? achados[0] : null;
+    if (!escolhido) {
+      return apiError(
+        achados.length ? `Mais de um fornecedor com "${termo}": informe fornecedor_id.` : `Fornecedor "${termo}" não encontrado (cadastre antes).`,
+        achados.length ? 409 : 404,
+        achados.map((f) => ({ id: f.id, nome: f.name, razao_social: f.legal_name, cnpj: f.document }))
+      );
+    }
+    fornecedorId = escolhido.id;
+    fornecedorNome = escolhido.name;
+  }
+
+  // Itens por código do produto.
+  const brutos = Array.isArray(b.itens) ? (b.itens as Array<Record<string, unknown>>) : [];
+  if (!brutos.length) return apiError("Informe itens: [{codigo, quantidade, preco_unitario}].", 400);
+  const codigos = brutos.map((i) => String(i?.codigo ?? "").trim().toUpperCase());
+  if (codigos.some((c) => !c)) return apiError("Todo item precisa de codigo.", 400);
+  const prods = await acharProdutos(db, tenant, [...new Set(brutos.map((i) => String(i?.codigo ?? "").trim()))]);
+  const faltam = codigos.filter((c) => !prods.has(c));
+  if (faltam.length) return apiError(`Produto não encontrado: ${[...new Set(faltam)].join(", ")}.`, 404);
+  const payload = brutos.map((i, k) => {
+    const p = prods.get(codigos[k])!;
+    return {
+      product_id: p.id,
+      description: typeof i.descricao === "string" && i.descricao.trim() ? i.descricao.trim() : p.name,
+      quantity: Number(i.quantidade),
+      unit: typeof i.unidade === "string" && i.unidade.trim() ? i.unidade.trim() : p.unit || "UN",
+      unit_price: Number(i.preco_unitario),
+      ipi_value: i.ipi_valor === undefined || i.ipi_valor === null ? undefined : Number(i.ipi_valor),
+    };
+  });
+  const bad = payload.findIndex((l) => !(l.quantity > 0) || !Number.isFinite(l.unit_price) || l.unit_price < 0);
+  if (bad >= 0) return apiError(`Item ${codigos[bad]}: quantidade > 0 e preco_unitario >= 0.`, 400);
+  const linhas = purchaseOrderLinesFromPayload(payload);
+  if (!linhas.ok) return apiError(linhas.message, linhas.status);
+
+  // Cabeçalho.
+  const data = b.data ? iso(b.data) : hoje;
+  if (!data || data > hoje) return apiError("data inválida (AAAA-MM-DD, até hoje).", 400);
+  const previsao = b.previsao ? iso(b.previsao) : null;
+  if (b.previsao && !previsao) return apiError("previsao inválida (AAAA-MM-DD).", 400);
+  const parcelas = num(b.parcelas, 1);
+  const diasPrimeiro = num(b.dias_primeiro_vencimento, 30);
+  const diasEntre = num(b.dias_entre_parcelas, 0);
+  const frete = num(b.frete, 0);
+  if (!Number.isInteger(parcelas) || parcelas < 1) return apiError("parcelas inválido (inteiro >= 1).", 400);
+  if (!Number.isInteger(diasPrimeiro) || diasPrimeiro < 0) return apiError("dias_primeiro_vencimento inválido (inteiro >= 0).", 400);
+  if (!Number.isInteger(diasEntre) || diasEntre < 0) return apiError("dias_entre_parcelas inválido (inteiro >= 0).", 400);
+  if (!Number.isFinite(frete) || frete < 0) return apiError("frete inválido.", 400);
+  const etapa = b.etapa ? String(b.etapa) : "compra";
+  if (!["chapa", "chapa_com_solda", "pintura", "compra"].includes(etapa)) {
+    return apiError("etapa inválida (chapa, chapa_com_solda, pintura, compra).", 400);
+  }
+  const statusPedido = String(b.status ?? "confirmado").toLowerCase();
+  if (!["confirmado", "confirmed", "rascunho", "draft"].includes(statusPedido)) {
+    return apiError('status inválido: "confirmado" (padrão) ou "rascunho".', 400);
+  }
+  const confirmar = statusPedido === "confirmado" || statusPedido === "confirmed";
+  const forma = typeof b.forma_pagamento === "string" ? b.forma_pagamento.trim().slice(0, 120) : "";
+  const obs = typeof b.observacao === "string" ? b.observacao.trim().slice(0, 1000) : "";
+  const notas = [
+    "Compra para estoque (sem requisição/PV), registrada pela HD Central.",
+    forma ? `Pagamento: ${forma}.` : "",
+    obs,
+  ].filter(Boolean).join("\n");
+
+  const criado = await createPurchaseOrder(admin, tenant, {
+    supplier_id: fornecedorId,
+    order_date: data,
+    expected_delivery: previsao,
+    etapa,
+    notes: notas,
+    requested_by: null,
+    discount: 0,
+    tax: 0,
+    freight_cost: frete,
+    insurance_cost: 0,
+    other_costs: 0,
+    total_tax_non_creditable: 0,
+    payment_installments: parcelas,
+    payment_days_to_first_due: diasPrimeiro,
+    payment_days_between_installments: diasEntre,
+    payment_installment_amounts: [],
+    lines: linhas.lines,
+  });
+  if (!criado.ok) return apiError(criado.message, criado.status);
+
+  let contas: unknown = null;
+  if (confirmar) {
+    const { data: po, error: upErr } = await admin
+      .from("purchase_orders")
+      .update({ status: "confirmed", approved_at: new Date().toISOString() })
+      .eq("id", criado.id)
+      .eq("tenant_id", tenant)
+      .select(
+        "id, po_number, order_date, expected_delivery, actual_delivery, supplier_id, subtotal, discount, tax, total_ipi, freight_cost, insurance_cost, other_costs, total_tax_non_creditable, payment_installments, payment_days_to_first_due, payment_days_between_installments, payment_installment_amounts"
+      )
+      .single();
+    if (upErr || !po) {
+      return apiError(`PC ${criado.po_number} criado em rascunho, mas não confirmado: ${upErr?.message ?? "sem retorno"}`, 500);
+    }
+    try {
+      contas = await ensurePayablesForPurchaseOrder(admin, tenant, purchaseOrderRowToPayablesInput(po), {
+        previousStatus: "draft",
+        currentStatus: "confirmed",
+      });
+    } catch (e) {
+      return apiError(
+        `PC ${criado.po_number} criado e confirmado, mas a conta a pagar falhou: ${e instanceof Error ? e.message : String(e)}`,
+        500
+      );
+    }
+  }
+
+  return apiOk(
+    {
+      criado: true,
+      pc: criado.po_number,
+      purchase_order_id: criado.id,
+      status: confirmar ? "confirmed" : "draft",
+      fornecedor: fornecedorNome,
+      itens: payload.map((l, k) => ({ codigo: codigos[k], descricao: l.description, quantidade: l.quantity, unidade: l.unit, preco_unitario: l.unit_price })),
+      subtotal: criado.subtotal,
+      total: criado.total,
+      contas_a_pagar: contas,
+      proximo_passo: confirmar
+        ? `Material chegou: {"acao":"receber","pc":"${criado.po_number}", nf_numero+nf_data | aguardando_nf:true}`
+        : "PC em rascunho: confirme na tela antes de receber.",
+    },
+    201
+  );
+}
+
+async function renomearProduto(db: Db, tenant: string, b: Record<string, unknown>): Promise<NextResponse> {
+  const codigo = String(b.codigo ?? "").trim().toUpperCase();
+  const nome = String(b.nome ?? "").replace(/\s+/g, " ").trim();
+  if (!codigo) return apiError("Informe codigo.", 400);
+  if (!nome || nome.length > 200) return apiError("Informe nome (1 a 200 caracteres).", 400);
+  const prods = await acharProdutos(db, tenant, [String(b.codigo ?? "").trim()]);
+  const p = prods.get(codigo);
+  if (!p) return apiError(`Produto ${codigo} não encontrado.`, 404);
+  if (p.name === nome) return apiOk({ codigo, nome, alterado: false });
+  const { error } = await db.from("products").update({ name: nome }).eq("id", p.id).eq("tenant_id", tenant);
+  if (error) return apiError("Erro ao renomear", 500, error.message);
+  return apiOk({ codigo: p.code ?? p.technical_code, nome_anterior: p.name, nome, alterado: true });
 }
 
 export const GET = comLogDoRobo("compras", "comprador", getHandler);

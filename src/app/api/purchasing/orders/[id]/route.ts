@@ -36,6 +36,8 @@ import { todayIsoSaoPaulo } from "@/shared/utils/date";
 
 const ETAPAS_PC = ["chapa", "chapa_com_solda", "pintura", "compra"];
 export const dynamic = "force-dynamic";
+// Recebimento: a cascata de custo nas composições roda depois da resposta (after) dentro deste limite.
+export const maxDuration = 300;
 
 type Params = { params: Promise<{ id: string }> };
 type PurchaseOrderUpdate =
