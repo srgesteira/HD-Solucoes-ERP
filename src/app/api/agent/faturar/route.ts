@@ -7,7 +7,7 @@ import { validateSalesOrderCanEmitNfe } from "@/modules/faturamento/lib/sales-or
 import { emitirNFe, consultarNFe } from "@/modules/faturamento/lib/nfe/focusnfe.service";
 import { sendAuthorizedNfeEmail } from "@/modules/fiscal/lib/bling/send-nfe-status-email";
 
-import { comLogDoRobo, travaEfeitoExternoDoRobo } from "@/modules/agent/lib/governance";
+import { comLogDoRobo, travaEfeitoExternoDoRobo, writeAuditLog, TOKEN_PREFIX } from "@/modules/agent/lib/governance";
 import { exigirAprovacao } from "@/modules/agent/lib/approvals";
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
@@ -162,7 +162,7 @@ async function postHandler(request: NextRequest) {
   const admin = createSupabaseAdminClient();
   const tenant = await resolveTenant(request, admin);
   if (typeof tenant !== "string") return tenant;
-  const body = (await request.json().catch(() => ({}))) as { pv?: string; acao?: string; to?: unknown; aprovacao_id?: unknown };
+  const body = (await request.json().catch(() => ({}))) as { pv?: string; acao?: string; to?: unknown; aprovacao_id?: unknown; ok_helder?: unknown };
   const so = await acharPedido(admin, tenant, String(body.pv ?? ""));
   if (typeof so === "string") return apiError(so, 404);
   const acao = String(body.acao ?? "");
@@ -171,12 +171,28 @@ async function postHandler(request: NextRequest) {
     if (trava) return trava;
   }
   // Pré-autorizado (Helder 16/12): reenviar ao cliente a NF-e JÁ AUTORIZADA do próprio pedido,
-  // só para o e-mail do cadastro (sem 'to' livre). Emitir continua pela fila do diretor.
+  // só para o e-mail do cadastro (sem 'to' livre).
   const envioPreAutorizado =
     acao === "enviar" &&
     !(Array.isArray(body.to) && body.to.length) &&
     (await notasDo(admin, tenant, so.id)).some((n) => n.status === "authorized");
-  if ((acao === "emitir" || acao === "enviar") && !envioPreAutorizado) {
+  // OK do Helder na conversa (Helder 18/12): a HD Central já pergunta "posso emitir?" e só chama com o OK dele.
+  // Só vale para a HD Central (Bearer AGENT_API_KEY, sem token de robô e sem x-robo) e exige o texto do OK, que vai para o log.
+  const authz = (request.headers.get("authorization") ?? "").replace(/^Bearer\s+/i, "").trim();
+  const okHelder = typeof body.ok_helder === "string" ? body.ok_helder.trim() : "";
+  const viaHdCentral = !!authz && !authz.startsWith(TOKEN_PREFIX) && !(request.headers.get("x-robo") ?? "").trim();
+  const okNaConversa = (acao === "emitir" || acao === "enviar") && viaHdCentral && okHelder.length >= 2;
+  if (okNaConversa) {
+    await writeAuditLog(asUntypedAdmin(admin), {
+      tenantId: tenant,
+      agentId: null,
+      action: `faturar.${acao}`,
+      outcome: "ok",
+      actor: "claude",
+      input: { pv: so.order_number, ok_helder: okHelder.slice(0, 300) },
+    });
+  }
+  if ((acao === "emitir" || acao === "enviar") && !envioPreAutorizado && !okNaConversa) {
     // Fase 5: robô só emite/envia com pedido APROVADO pelo diretor na fila (uma aprovação vale para emitir e enviar o mesmo PV).
     const valor = so.total != null ? ` (R$ ${Number(so.total).toLocaleString("pt-BR", { minimumFractionDigits: 2 })})` : "";
     const aprov = await exigirAprovacao(request, tenant, "faturista", body.aprovacao_id, {
